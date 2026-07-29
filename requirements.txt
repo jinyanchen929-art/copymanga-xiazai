@@ -1,0 +1,11 @@
+# 拷贝漫画 GUI 工具 —— Windows 桌面版运行依赖
+# 建议使用 Python 3.11 ~ 3.13
+
+requests>=2.31.0
+Pillow>=10.0.0
+
+# 说明：
+# - tkinter 为 Python 标准库，Windows 安装版自带；
+#   Linux 需执行: sudo apt install python3-tk
+# - 图片超分（Real-ESRGAN）使用内置的 realesrgan-ncnn-vulkan.exe，
+#   无需额外 Python 包；CPU 模式依赖内置 swiftshader/ 软件 Vulkan。

@@ -1,0 +1,43 @@
+# ===== 构建中间产物（PyInstaller）=====
+build/
+build2/
+build_new/
+build_v*/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+
+# ===== 调试 / 测试脚本（不入库）=====
+test_*.py
+diag_*.py
+
+# ===== 历史打包 spec（仅保留 CopyManga.spec）=====
+CopyManga_v*.spec
+
+# ===== 缓存与本地数据 =====
+.wdm_cache/
+.workbuddy/
+.venera_device.json
+
+# ===== 压缩包 / 系统临时文件 =====
+android.zip
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ===== Android 构建产物（非源码）=====
+android/__pycache__/
+android/bin/
+android/.buildozer/
+
+# ===== 其他本地遗留文件 =====
+dist_new/
+realesrgan-bundle.zip
+realesrgan_bundle/
+*.ps1
+/*.bat
+
+# ===== Android 版（当前不需要，已从仓库移除，本地保留备用）=====
+android/
+.github/workflows/build-apk.yml
