@@ -2255,21 +2255,44 @@ class DetailWindow(tk.Toplevel):
         reader.focus_set()
 
     def _on_double_click(self, event):
-        """Double-click: open manga reader for selected chapter"""
-        row = self.ch_tree.identify_row(event.y)
-        if not row:
-            return
-        idx = self.ch_tree.index(row)
-        if idx >= len(self.chapters_data):
-            return
-        # Open reader with chapter at this index
-        reader = MangaReader(self.master, self.api, self.comic,
-                             self.chapters_data, idx, self.download_dir,
-                             initial_mode=self._reader_mode_init,
-                             initial_zoom=self._reader_zoom_init,
-                             on_change=self._on_reader_change)
-        reader._load_current_chapter()
-        reader.focus_set()
+        """Double-click: open manga reader for selected chapter (online reading)"""
+        try:
+            row = self.ch_tree.identify_row(event.y)
+            if not row:
+                return
+            idx = self.ch_tree.index(row)
+            if idx < 0 or idx >= len(self.chapters_data):
+                messagebox.showwarning("提示", "章节索引无效，请稍候重试")
+                return
+
+            ch = self.chapters_data[idx]
+            ch_name = ch.get("name", f"第{idx+1}话")
+            pw = self.comic.get("path_word", "")
+            uuid = ch.get("uuid", "")
+
+            # 数据完整性检查
+            if not pw:
+                messagebox.showwarning("提示", "该漫画缺少 path_word，无法在线阅读\n\n"
+                                      "建议：尝试下载后本地阅读")
+                return
+            if not uuid:
+                messagebox.showwarning("提示", f"章节「{ch_name}」缺少 UUID，无法获取图片\n\n"
+                                      "可能原因：API 返回数据不完整，请尝试刷新详情页")
+                return
+
+            # Open reader with chapter at this index
+            reader = MangaReader(self.master, self.api, self.comic,
+                                 self.chapters_data, idx, self.download_dir,
+                                 on_change=None)
+            reader._load_current_chapter()
+            reader.focus_set()
+        except Exception as e:
+            messagebox.showerror("阅读器启动失败",
+                                 f"打开在线阅读器时发生错误:\n\n{e}\n\n"
+                                 "可能原因:\n"
+                                 "• 网络连接异常\n"
+                                 "• API 服务不可用\n"
+                                 "• 章节数据加载不完整")
 
     def _do_download(self):
         sels = self.ch_tree.selection()
@@ -3447,7 +3470,15 @@ class MangaReader(tk.Toplevel):
                         text=f"重试中 ({rc}/{max_retries})..."))
 
                 content = self.api.chapter_content(pw, uuid)
+
+                # 防御性检查：确保 content 是字典
+                if not isinstance(content, dict):
+                    raise Exception(f"API 返回数据格式异常: {type(content).__name__}")
+
                 imgs = content.get("contents", [])
+                if not isinstance(imgs, list):
+                    # 某些 API 可能将 contents 嵌套在其他字段
+                    imgs = []
 
                 # Sort by index
                 imgs.sort(key=lambda x: x.get("index", 0))
