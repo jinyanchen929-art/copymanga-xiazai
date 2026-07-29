@@ -73,8 +73,7 @@ copymanga-xiazai/
 
 | 模式 | 说明 |
 |------|------|
-| 自动 | 检测到可用 GPU 则用 GPU，否则回退 SwiftShader（CPU） |
-| GPU  | 指定 GPU 序号（0–15）进行硬件加速 |
+| GPU  | 指定 GPU 进行硬件加速 |
 | CPU  | 强制使用内置 SwiftShader 软件推理（无需独显） |
 
 超分引擎与 SwiftShader 已随仓库内置（`realesrgan/`、`swiftshader/`），打包后一并打入 exe。
