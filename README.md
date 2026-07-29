@@ -16,7 +16,7 @@
 - 🚀 **AI 图片超分**：内置 Real-ESRGAN（ncnn-vulkan）引擎，可放大模糊图片；
   - 自动调用独立显卡（GPU）加速；
   - 无独显时自动回退到内置 **SwiftShader** 软件 Vulkan，在 CPU 上完成 AI 推理；
-  - 提供「自动 / GPU / CPU」设备选择与 GPU 序号（0–15）选择。
+  - 提供「自动 / GPU / CPU」设备选择
 
 ---
 
