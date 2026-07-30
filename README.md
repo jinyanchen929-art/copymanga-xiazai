@@ -1,4 +1,4 @@
-# 拷贝漫画下载器 GUI 工具（CopyManga GUI）v1.0
+# 拷贝漫画批量下载器 GUI 工具（CopyManga GUI）v1.0
 
 一个基于 **Python + tkinter** 的拷贝漫画（第三方镜像站）桌面客户端，支持搜索、分类浏览、章节下载与本地阅读，并内置 **AI 图片超分** 功能。
 
