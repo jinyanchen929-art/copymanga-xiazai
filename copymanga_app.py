@@ -108,8 +108,11 @@ API_OPTIONS = {
     "api.2024manga.com":   {"url": "https://api.2024manga.com/api/v3",   "version": "3.0.6",     "platform": "3", "app_ver": "3.0.6"},
     "api.copymanga.info":  {"url": "https://api.copymanga.info/api/v3",  "version": "2025.08.15", "platform": "1", "app_ver": "3.0.0"},
 }
-DEFAULT_API_NAME = "api.2025copy.com"
+DEFAULT_API_NAME = "api.copy3000.com"
 DEFAULT_API_BASE = API_OPTIONS[DEFAULT_API_NAME]["url"]
+
+# 内置 API 名称集合（用于区分内置与用户自定义，删除时保护内置）
+_BUILTIN_API_NAMES = frozenset(API_OPTIONS.keys())
 
 # 回退域名列表 — comic2/comics/章节等受限端点自动回退（App API 域名）
 _FALLBACK_BASE_URLS = [
@@ -1023,7 +1026,7 @@ class API:
         self.platform = platform  # "1"=web, "3"=app
         self._lock = threading.Lock()
         self._last = 0
-        self.enable_fallback = True  # 是否启用多域名自动回退（由 App 设置控制）
+        self.enable_fallback = False  # 是否启用多域名自动回退（由 App 设置控制，默认关闭）
         # 设备指纹 — 持久化存储（仅 App API 需要）
         if device_cfg is None:
             device_cfg = _load_device_cfg()
@@ -1528,7 +1531,8 @@ class API:
 # Detail Window (popup) - uses ONLY pack geometry manager
 # ============================================================
 class DetailWindow(tk.Toplevel):
-    def __init__(self, master, api, comic, loader, add_dl, download_dir=""):
+    def __init__(self, master, api, comic, loader, add_dl, download_dir="",
+                 reader_mode=None, reader_zoom=None, on_reader_change=None):
         super().__init__(master)
         self.api = api
         self.comic = comic
@@ -1537,6 +1541,10 @@ class DetailWindow(tk.Toplevel):
         self.download_dir = download_dir
         self.chapters_data = []
         self._manifest = {}  # pre-loaded manifest {ch_name: {expected, actual, status}}
+        # 阅读器全局设置 + 父窗口回调（在线/本地阅读器统一同步）
+        self._reader_mode_init = reader_mode
+        self._reader_zoom_init = reader_zoom
+        self._on_reader_change = on_reader_change
         self.title(f"{comic.get('name', '??')} - 章节列表")
         self.geometry("720x640")
         self.minsize(600, 480)
@@ -2283,7 +2291,9 @@ class DetailWindow(tk.Toplevel):
             # Open reader with chapter at this index
             reader = MangaReader(self.master, self.api, self.comic,
                                  self.chapters_data, idx, self.download_dir,
-                                 on_change=None)
+                                 initial_mode=self._reader_mode_init,
+                                 initial_zoom=self._reader_zoom_init,
+                                 on_change=self._on_reader_change)
             reader._load_current_chapter()
             reader.focus_set()
         except Exception as e:
@@ -3226,7 +3236,9 @@ class LocalDetailWindow(tk.Toplevel):
         if not self.path_word:
             return
         comic = {"name": self.comic_name, "path_word": self.path_word, "uuid": ""}
-        DetailWindow(self.master, self.api, comic, None, self.add_dl, self.download_dir)
+        DetailWindow(self.master, self.api, comic, None, self.add_dl, self.download_dir,
+                     reader_mode=self._reader_mode_init, reader_zoom=self._reader_zoom_init,
+                     on_reader_change=self._on_reader_change)
 
 
 # ============================================================
@@ -3260,6 +3272,11 @@ class MangaReader(tk.Toplevel):
         # State
         self.mode = tk.StringVar(value=initial_mode or "single_rtl")
         self.zoom_level = tk.StringVar(value=initial_zoom or "适应宽度")  # 适应宽度 / 适应高度 / 100 / 150 / 200
+        # Combobox 显示用 StringVar（持有中文标签），与 self.mode（持有英文 key）分离
+        self._mode_display = tk.StringVar(value=self.MODE_LABELS.get(self.mode.get(), "单页 (右→左)"))
+        # 同步：当 self.mode 被外部修改时，自动更新 _mode_display
+        self.mode.trace_add("write", lambda *_: self._mode_display.set(
+            self.MODE_LABELS.get(self.mode.get(), "单页 (右→左)")))
         self._pil_images = {}     # {index: PIL.Image} for current chapter
         self._tk_images = {}      # {index: ImageTk.PhotoImage}
         self._canvas_ids = {}     # {index: canvas_image_id}
@@ -3334,7 +3351,7 @@ class MangaReader(tk.Toplevel):
         
         # Mode selector
         ttk.Label(row2, text="模式:", font=("", 8)).pack(side=tk.LEFT, padx=(0, 2))
-        cb_mode = ttk.Combobox(row2, textvariable=self.mode,
+        cb_mode = ttk.Combobox(row2, textvariable=self._mode_display,
                                values=list(self.MODE_LABELS.values()),
                                state="readonly", width=11)
         cb_mode.pack(side=tk.LEFT, padx=1)
@@ -4457,6 +4474,12 @@ class MangaReader(tk.Toplevel):
     
     def _on_mode_change(self, event=None):
         """Mode changed via dropdown"""
+        # 从显示标签反查 key
+        label = self._mode_display.get()
+        label_to_key = {v: k for k, v in self.MODE_LABELS.items()}
+        key = label_to_key.get(label, "single_rtl")
+        if self.mode.get() != key:
+            self.mode.set(key)
         self._page_idx = 0
         self._ref_img_size = None  # 重置参考尺寸
         self._render()
@@ -4556,6 +4579,7 @@ class App:
         self._setup_theme()
 
         self.api_name = DEFAULT_API_NAME
+        self.custom_apis = {}  # 用户自定义 API（非内置）
         self.api = API()
         self.download_dir = os.path.join(os.path.expanduser("~"), "Downloads", "CopyManga")
         self.high_quality = tk.BooleanVar(value=True)
@@ -4567,7 +4591,7 @@ class App:
         self.dl_delay_ms   = tk.IntVar(value=0)    # 图片间隔 (毫秒, 并行下载时无效)
         self.fav_ordering  = tk.StringVar(value="-datetime_updated")  # 收藏夹排序
         self.dl_retries    = tk.IntVar(value=2)    # 下载失败重试次数 (默认2)
-        self.enable_fallback = tk.BooleanVar(value=True)  # 自动回退域名 (默认开启)
+        self.enable_fallback = tk.BooleanVar(value=False)  # 自动回退域名 (默认关闭)
 
         # 阅读器全局设置（持久化到配置，主界面和阅读器双向同步）
         self.reader_mode = tk.StringVar(value="single_rtl")  # 单页 (右→左) / 双页 / 上下滚动 等
@@ -4755,11 +4779,17 @@ class App:
                     self.dl_prefetch_count.set(c.get("dl_prefetch_count", 2))
                     self.dl_delay_ms.set(c.get("dl_delay_ms", 0))
                     self.dl_retries.set(c.get("dl_retries", 2))
-                    self.enable_fallback.set(c.get("enable_fallback", True))
+                    self.enable_fallback.set(c.get("enable_fallback", False))
                     # 阅读器全局设置
                     self.reader_mode.set(c.get("reader_mode", "single_rtl"))
                     self.reader_zoom.set(c.get("reader_zoom", "适应宽度"))
                     self.show_done_popup.set(c.get("show_done_popup", True))
+                    # 加载用户自定义 API 地址
+                    self.custom_apis = c.get("custom_apis", {})
+                    for name, cfg in self.custom_apis.items():
+                        if name not in API_OPTIONS:  # 不覆盖内置
+                            API_OPTIONS[name] = cfg
+
                     # support old-style api_base or new-style api_name
                     api_name = c.get("api_name", c.get("api_base", DEFAULT_API_NAME))
                     # if old config stored full URL, map back to name
@@ -4800,6 +4830,7 @@ class App:
                     "show_done_popup": self.show_done_popup.get(),
                     "api_name": self.api_name,
                     "token": self.api.token,
+                    "custom_apis": self.custom_apis,
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -4811,12 +4842,13 @@ class App:
                 self.reader_mode.set(value)
                 # 同步更新设置页面的 Combobox 显示
                 if hasattr(self, "cb_reader_mode"):
-                    label_to_key = {v: k for k, v in {
+                    # key -> label 映射（key 是 reader_mode 用的英文 key）
+                    key_to_label = {
                         "single_rtl": "单页 (右→左)", "single_ltr": "单页 (左→右)",
                         "double_rtl": "双页 (右→左)", "double_ltr": "双页 (左→右)",
                         "vertical":   "上下滚动",     "webtoon":    "连续拼接",
-                    }.items()}
-                    new_label = label_to_key.get(value, "单页 (右→左)")
+                    }
+                    new_label = key_to_label.get(value, "单页 (右→左)")
                     if self.cb_reader_mode.get() != new_label:
                         self.cb_reader_mode.set(new_label)
             elif kind == "zoom":
@@ -5069,7 +5101,9 @@ class App:
                 _sync_enrich_comic_meta(self.api, comic)
             except Exception:
                 pass
-            DetailWindow(self.root, self.api, comic, None, self.add_dl, self.download_dir)
+            DetailWindow(self.root, self.api, comic, None, self.add_dl, self.download_dir,
+                        reader_mode=self.reader_mode.get(), reader_zoom=self.reader_zoom.get(),
+                        on_reader_change=self._on_reader_setting_changed)
 
     def _tree_rightclick(self, event):
         tree = event.widget
@@ -5086,9 +5120,13 @@ class App:
 
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="查看详情", command=lambda c=comic: DetailWindow(
-            self.root, self.api, c, None, self.add_dl, self.download_dir))
+            self.root, self.api, c, None, self.add_dl, self.download_dir,
+            reader_mode=self.reader_mode.get(), reader_zoom=self.reader_zoom.get(),
+            on_reader_change=self._on_reader_setting_changed))
         menu.add_command(label="快速下载", command=lambda c=comic: DetailWindow(
-            self.root, self.api, c, None, self.add_dl, self.download_dir))
+            self.root, self.api, c, None, self.add_dl, self.download_dir,
+            reader_mode=self.reader_mode.get(), reader_zoom=self.reader_zoom.get(),
+            on_reader_change=self._on_reader_setting_changed))
         menu.add_separator()
         menu.add_command(label=f"📋 复制漫画名: {name[:20]}{'...' if len(name) > 20 else ''}",
                          command=lambda n=name: (self.root.clipboard_clear(),
@@ -5178,8 +5216,10 @@ class App:
         api_names = list(API_OPTIONS.keys())
         self.cb_api = ttk.Combobox(sf, values=api_names, state="readonly", width=24)
         self.cb_api.set(self.api_name)
-        self.cb_api.grid(row=0, column=1, sticky=tk.W, padx=10, pady=4)
+        self.cb_api.grid(row=0, column=1, sticky=tk.W, padx=(10, 4), pady=4)
         self.cb_api.bind("<<ComboboxSelected>>", self._on_api_change)
+        ttk.Button(sf, text="+ 添加", command=self._add_custom_api, width=6).grid(row=0, column=2, sticky=tk.W, padx=2, pady=4)
+        ttk.Button(sf, text="- 删除", command=self._delete_api, width=6).grid(row=0, column=3, sticky=tk.W, padx=2, pady=4)
 
         ttk.Label(sf, text="下载目录：").grid(row=1, column=0, sticky=tk.W, pady=4)
         self.lbl_dir = ttk.Label(sf, text=self.download_dir, foreground="#666", wraplength=400)
@@ -5210,14 +5250,15 @@ class App:
         ttk.Label(rf, text="阅读模式：").grid(row=0, column=0, sticky=tk.W, pady=4)
         mode_labels = ["单页 (右→左)", "单页 (左→右)", "双页 (右→左)", "双页 (左→右)",
                        "上下滚动", "连续拼接"]
-        # 反向映射：标签 -> key
-        mode_label_to_key = {v: k for k, v in {
+        # 双向映射：key <-> 标签
+        mode_key_to_label = {
             "single_rtl": "单页 (右→左)", "single_ltr": "单页 (左→右)",
             "double_rtl": "双页 (右→左)", "double_ltr": "双页 (左→右)",
             "vertical":   "上下滚动",     "webtoon":    "连续拼接",
-        }.items()}
+        }
+        mode_label_to_key = {v: k for k, v in mode_key_to_label.items()}
         # 当前 key 对应的标签
-        current_mode_label = mode_label_to_key.get(self.reader_mode.get(), "单页 (右→左)")
+        current_mode_label = mode_key_to_label.get(self.reader_mode.get(), "单页 (右→左)")
         self.cb_reader_mode = ttk.Combobox(rf, values=mode_labels,
                                             state="readonly", width=18)
         self.cb_reader_mode.set(current_mode_label)
@@ -5919,6 +5960,122 @@ class App:
         # reload discover
         self._load_discover()
 
+    def _refresh_api_combobox(self):
+        """刷新 API 下拉框列表"""
+        self.cb_api["values"] = list(API_OPTIONS.keys())
+
+    def _add_custom_api(self):
+        """弹出对话框添加自定义 API 地址"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("添加自定义 API")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        dlg.geometry("420x220")
+        dlg.protocol("WM_DELETE_WINDOW", lambda: None)  # 禁止 X 关闭，只能点按钮
+
+        # 居中显示
+        dlg.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - 420) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 220) // 2
+        dlg.geometry(f"+{x}+{y}")
+
+        frm = ttk.Frame(dlg, padding=16)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(frm, text="名称：", font=("", 10)).grid(row=0, column=0, sticky=tk.W, pady=(0, 6))
+        entry_name = ttk.Entry(frm, width=38)
+        entry_name.grid(row=0, column=1, pady=(0, 6))
+        entry_name.insert(0, "api.example.com")
+
+        ttk.Label(frm, text="URL：", font=("", 10)).grid(row=1, column=0, sticky=tk.W, pady=(0, 6))
+        entry_url = ttk.Entry(frm, width=38)
+        entry_url.grid(row=1, column=1, pady=(0, 6))
+        entry_url.insert(0, "https://api.example.com/api/v3")
+
+        ttk.Label(frm, text="平台类型：", font=("", 10)).grid(row=2, column=0, sticky=tk.W, pady=(0, 6))
+        var_platform = tk.StringVar(value="1")
+        platform_frm = ttk.Frame(frm)
+        platform_frm.grid(row=2, column=1, sticky=tk.W, pady=(0, 6))
+        ttk.Radiobutton(platform_frm, text="Web (platform=1)", variable=var_platform, value="1").pack(side=tk.LEFT)
+        ttk.Radiobutton(platform_frm, text="App (platform=3)", variable=var_platform, value="3").pack(side=tk.LEFT, padx=(10, 0))
+
+        msg_label = ttk.Label(frm, text="", foreground="#d32f2f", wraplength=380)
+        msg_label.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
+
+        def _do_add():
+            name = entry_name.get().strip()
+            url = entry_url.get().strip()
+            platform = var_platform.get()
+
+            # 校验
+            if not name:
+                msg_label.config(text="❌ 请输入名称（如 api.myserver.com）")
+                return
+            if not url:
+                msg_label.config(text="❌ 请输入 URL（如 https://api.xxx.com/api/v3）")
+                return
+            if not url.startswith("http"):
+                url = "https://" + url
+            if name in API_OPTIONS:
+                msg_label.config(text=f"❌ 名称「{name}」已存在，请换一个")
+                return
+
+            # 确定版本号
+            version = "2025.08.15" if platform == "1" else "3.0.6"
+            app_ver = "3.0.0" if platform == "1" else "3.0.6"
+
+            cfg = {"url": url, "version": version, "platform": platform, "app_ver": app_ver}
+            API_OPTIONS[name] = cfg
+            self.custom_apis[name] = cfg
+            self._refresh_api_combobox()
+            self.cb_api.set(name)
+            self._on_api_change()  # 切换到新 API
+            self._save_config()
+            self._status(f"已添加自定义 API: {name}")
+            dlg.destroy()
+
+        btn_frm = ttk.Frame(frm)
+        btn_frm.grid(row=4, column=0, columnspan=2, sticky=tk.E, pady=(10, 0))
+        ttk.Button(btn_frm, text="添加", command=_do_add, width=8).pack(side=tk.RIGHT, padx=(8, 0))
+        ttk.Button(btn_frm, text="取消", command=dlg.destroy, width=8).pack(side=tk.RIGHT)
+
+        entry_name.focus_set()
+        entry_name.select_range(0, tk.END)
+        dlg.bind("<Return>", lambda e: _do_add())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+
+    def _delete_api(self):
+        """删除当前选中的 API 地址（内置保护）"""
+        api_name = self.cb_api.get()
+        if not api_name:
+            return
+
+        # 保护内置 API
+        if api_name in _BUILTIN_API_NAMES:
+            messagebox.showwarning("无法删除",
+                f"「{api_name}」是内置 API 地址，不能删除。\n\n"
+                "只能删除用户自行添加的自定义 API。", parent=self.root)
+            return
+
+        # 确认删除
+        if not messagebox.askyesno("确认删除",
+                f"确定要删除自定义 API「{api_name}」吗？\n\n"
+                f"URL: {API_OPTIONS[api_name]['url']}", parent=self.root):
+            return
+
+        # 如果正在使用被删的 API，先切回默认
+        if self.api_name == api_name:
+            self.cb_api.set(DEFAULT_API_NAME)
+            self._on_api_change()
+
+        # 从字典中移除
+        del API_OPTIONS[api_name]
+        self.custom_apis.pop(api_name, None)
+        self._refresh_api_combobox()
+        self._save_config()
+        self._status(f"已删除自定义 API: {api_name}")
+
     def _on_api_change_internal(self, url):
         """内部 API 切换（不触发 UI 事件）"""
         token = self.api.token
@@ -6224,6 +6381,12 @@ class App:
         "最热门": "-popular", "最多观看": "-views"
     }
     _TOP_MAP = {"全部": "", "日漫": "japan", "韩漫": "korea", "美漫": "west", "已完结": "finish"}
+    # 地区关键词映射（用于客户端筛选 homeIndex 回退数据）
+    _REGION_KEYWORDS = {
+        "japan": ["日本", "日漫", "japan"],
+        "korea": ["韩国", "韩漫", "korea"],
+        "west":  ["欧美", "美漫", "west"],
+    }
 
     def _do_browse(self):
         ordering_label = self.cb_order.get()
@@ -6240,36 +6403,194 @@ class App:
         self._status("正在浏览...")
         def w():
             try:
-                items = self.api.comics(ordering=ordering, theme=theme, top=top, off=offset).get("list", [])
-                if not items and offset == 0:
-                    # 某些 API 的 /comics 端点返回空，尝试用 homeIndex 数据
+                items = []
+                used_fallback = False
+
+                # ---- Step 1: 优先使用用户选中的 API ----
+                try:
+                    items = self.api.comics(ordering=ordering, theme=theme, top=top, off=offset).get("list", [])
+                except Exception:
+                    pass
+
+                # ---- Step 2: 用户 API 无数据 -> 网页端同款 Web API 回退（仅在"域名回退"开启时生效）----
+                # 参考 copy20.com 网页分类页：https://www.copy20.com/comics?top=japan&theme=aiqing&ordering=-datetime_updated
+                # Web API 的 /comics 端点完整支持 top/theme/ordering 三个参数，行为与网页端一致
+                if not items and self.enable_fallback:
                     try:
-                        hi = self.api.get("/h5/homeIndex")
-                        topics_list = hi.get("topicsList", {}).get("list", [])
-                        if topics_list:
-                            # topics 包含 comics 字段
-                            combined = []
-                            for t in topics_list:
-                                comics = t.get("comics", [])
-                                for c in comics:
-                                    comic = c.get("comic", c)
-                                    combined.append(comic)
-                                    if len(combined) >= 50:
-                                        break
-                                if len(combined) >= 50:
-                                    break
-                            if combined:
-                                items = combined
+                        web_api_url = "https://api.2025copy.com/api/v3"
+                        p = {"limit": PAGE_SIZE, "offset": offset, "ordering": ordering}
+                        if theme: p["theme"] = theme
+                        if top:   p["top"] = top
+                        web_headers = {
+                            "User-Agent": UA,
+                            "Accept": "application/json",
+                            "platform": "1",
+                            "version": "2025.08.15",
+                            "webp": "1",
+                            "region": "1",
+                        }
+                        if self.api.token:
+                            web_headers["authorization"] = f"Token {self.api.token}"
+                        r = self.api._session.get(f"{web_api_url}/comics", params=p, headers=web_headers, timeout=12)
+                        if r.status_code == 200:
+                            data = r.json()
+                            if isinstance(data, dict) and data.get("code") == 200:
+                                results = data.get("results", data)
+                                if isinstance(results, dict):
+                                    lst = results.get("list", [])
+                                    if lst:
+                                        items = lst
                     except Exception:
                         pass
+
+                # ---- Step 3: 所有 /comics 端点都无数据 -> homeIndex 回退 ----
+                if not items and offset == 0:
+                    try:
+                        hi = self.api.get("/h5/homeIndex")
+                        # 获取更完整的数据源（与 latest() 方法一致）
+                        recs = hi.get("recComics", {}).get("list", [])
+                        ranks_d = hi.get("rankDayComics", {}).get("list", [])
+                        ranks_w = hi.get("rankWeekComics", {}).get("list", [])
+                        ranks_m = hi.get("rankMonthComics", {}).get("list", [])
+                        finish = hi.get("finishComics", {}).get("list", [])
+                        topics_list = hi.get("topicsList", {}).get("list", [])
+
+                        seen = set()
+                        combined = []
+                        # 合并所有数据源
+                        for item in recs + ranks_d + ranks_w + ranks_m + finish:
+                            c = item.get("comic", item)
+                            pw = c.get("path_word", "")
+                            if pw and pw not in seen:
+                                seen.add(pw)
+                                combined.append(c)
+                        # 也加入 topicsList 中的漫画
+                        for t in topics_list:
+                            for c in t.get("comics", []):
+                                comic = c.get("comic", c)
+                                pw = comic.get("path_word", "")
+                                if pw and pw not in seen:
+                                    seen.add(pw)
+                                    combined.append(comic)
+
+                        if combined:
+                            items = combined
+                            used_fallback = True
+                    except Exception:
+                        pass
+
+                # ---- Step 4: 客户端筛选（仅在 homeIndex 回退数据上生效） ----
+                # Web API 的 /comics 端点已完成服务端筛选（top/theme/ordering），无需客户端再筛
+                # homeIndex 是未筛选的原始首页数据，需要客户端筛选
+                if items and used_fallback and (top or theme):
+                    filtered = self._apply_browse_filter(items, top, theme)
+                    if filtered is not None:
+                        items = filtered
+
+                # 客户端排序（仅在 homeIndex 回退数据上生效）
+                if items and ordering and used_fallback:
+                    items = self._apply_browse_sort(items, ordering)
+
                 self.root.after(0, lambda: self._populate(self.tree_browse, items))
                 msg = f"分类浏览: {len(items)} 条结果"
-                if not items:
-                    msg += " (此API不支持漫画分类/列表，请切换到 api.manga2026.xyz)"
                 self.root.after(0, lambda m=msg: self._status(m))
             except Exception as e:
                 self.root.after(0, lambda e=e: self._status(f"加载失败: {e}"))
         threading.Thread(target=w, daemon=True).start()
+
+    def _apply_browse_filter(self, items, top, theme):
+        """对 comic 列表应用地区/状态和题材筛选（客户端过滤）"""
+        if not top and not theme:
+            return None  # 无需筛选
+
+        result = []
+        for comic in items:
+            # 地区/状态筛选
+            if top:
+                if top == "finish":
+                    # 已完结：检查 serialize_complete 等字段
+                    ser = comic.get("serialize_complete", comic.get("serializeComplete", None))
+                    st = comic.get("status", None)
+                    is_finished = False
+                    if ser is not None:
+                        try:
+                            is_finished = (int(ser) == 1)
+                        except (ValueError, TypeError):
+                            pass
+                    if not is_finished and isinstance(st, int):
+                        is_finished = (st == 1)
+                    if not is_finished and isinstance(st, str) and st in ("1", "已完结"):
+                        is_finished = True
+                    if not is_finished:
+                        continue
+                elif top in self._REGION_KEYWORDS:
+                    # 地区筛选：放宽策略 — region 字段缺失时放行（兼容端点数据缺字段的 API）
+                    keywords = self._REGION_KEYWORDS[top]
+                    region = str(comic.get("region", "") or "").strip()
+                    name = str(comic.get("name", "") or "")
+                    # 检查 region 字段（web API 通常有）
+                    if region:
+                        matched = any(kw.lower() in region.lower() for kw in keywords)
+                    else:
+                        # region 字段缺失 — 用 name 关键词兜底
+                        matched = any(kw in name for kw in keywords[:2])
+                        # 兜底也没有 → 放行（不强制筛掉，避免全空）
+                        if not matched:
+                            matched = True
+                    if not matched:
+                        continue
+
+            # 题材筛选
+            if theme and theme != "全部":
+                types_raw = comic.get("types") or comic.get("theme") or comic.get("tag") or []
+                type_names = set()
+                if isinstance(types_raw, list):
+                    for t in types_raw:
+                        if isinstance(t, dict):
+                            type_names.add(str(t.get("name", "")))
+                            type_names.add(str(t.get("path_word", "")))
+                        else:
+                            type_names.add(str(t))
+                # 检查题材是否匹配（theme 是 path_word 或名称）
+                # 放宽：types 字段缺失时也放行（兼容端点数据缺字段的 API）
+                if type_names and theme not in type_names and theme not in [tn.lower() for tn in type_names]:
+                    continue
+
+            result.append(comic)
+
+        return result
+
+    def _apply_browse_sort(self, items, ordering):
+        """对 comic 列表进行客户端排序"""
+        import time as _time
+        try:
+            reverse = ordering.startswith("-")
+            key = ordering.lstrip("-")
+
+            key_map = {
+                "datetime_updated": "datetime_updated",
+                "popular": "popular",
+                "views": "views",
+            }
+            sort_key = key_map.get(key, "datetime_updated")
+
+            def _sort_key(c):
+                val = c.get(sort_key, 0)
+                if val is None:
+                    return 0
+                if isinstance(val, str):
+                    try:
+                        return _time.mktime(_time.strptime(val, "%Y-%m-%d %H:%M:%S")) if len(val) > 10 else 0
+                    except:
+                        return 0
+                try:
+                    return float(val)
+                except:
+                    return 0
+
+            return sorted(items, key=_sort_key, reverse=reverse)
+        except Exception:
+            return items
 
     def _browse_page_cb(self, offset):
         ordering_label = self.cb_order.get()
@@ -7609,7 +7930,9 @@ class App:
             _sync_enrich_comic_meta(self.api, comic)
         except Exception:
             pass
-        DetailWindow(self.root, self.api, comic, None, self.add_dl, self.download_dir)
+        DetailWindow(self.root, self.api, comic, None, self.add_dl, self.download_dir,
+                    reader_mode=self.reader_mode.get(), reader_zoom=self.reader_zoom.get(),
+                    on_reader_change=self._on_reader_setting_changed)
     def _local_update_selected(self):
         sel = self.tree_local.selection()
         if not sel:
