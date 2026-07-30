@@ -59,7 +59,7 @@ _HAS_CURL = _CURL_EXE is not None
 # ============================================================
 # Config
 # ============================================================
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_gui_config.json")
 READING_PROGRESS_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_reading_progress.json")
 
@@ -910,36 +910,44 @@ def _extract_status_from_comic_obj(c):
                 return "已完结"
     return ""
 
-def _get_chapter_status(download_dir, comic_name, ch_name):
+def _get_chapter_status(download_dir, comic_name, ch_name, group_name=""):
     """Returns 'complete' / 'incomplete' / 'unknown' / 'none' for a chapter
     - complete: manifest 标记完整 或 actual >= expected
     - incomplete: manifest 标记不完整 且 actual < expected
     - unknown: 无 manifest 记录但本地有图片（无法判断是否完整）
     - none: 无本地文件
+    group_name: 远程分组名（处理 "第N话(分组名)" 后缀的本地文件夹）
     """
     if not download_dir:
         return "none"
     manifest = _load_dm_manifest(download_dir, comic_name)
     # manifest 的 chapters 字段可能不存在或为空 dict
     chapters = manifest.get("chapters", {}) if isinstance(manifest, dict) else {}
-    if ch_name in chapters:
-        rec = chapters[ch_name]
-        st = rec.get("status", "none")
-        # 如果标记为 incomplete 但实际张数已达预期 → 修正为 complete
-        if st == "incomplete":
-            expected = rec.get("expected", 0)
-            actual = rec.get("actual", 0)
-            if isinstance(expected, int) and isinstance(actual, int) and expected > 0 and actual >= expected:
-                return "complete"
-        return st
+    # 同时检查可能的 suffixed key（manifest 可能存储为 "第N话(分组名)"）
+    suffixed_key = f"{ch_name}({group_name})" if group_name else ""
+    for key in (ch_name, suffixed_key):
+        if key and key in chapters:
+            rec = chapters[key]
+            st = rec.get("status", "none")
+            # 如果标记为 incomplete 但实际张数已达预期 → 修正为 complete
+            if st == "incomplete":
+                expected = rec.get("expected", 0)
+                actual = rec.get("actual", 0)
+                if isinstance(expected, int) and isinstance(actual, int) and expected > 0 and actual >= expected:
+                    return "complete"
+            return st
     # fallback: scan folder（无 manifest 记录时）
-    path = os.path.join(download_dir, comic_name, ch_name)
-    if os.path.isdir(path):
-        imgs = [f for f in os.listdir(path)
-                if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png'))
-                and os.path.isfile(os.path.join(path, f))]
-        if imgs:
-            return "unknown"  # 有图片但无 manifest 记录 → 无法判定完整性
+    candidates = [ch_name]
+    if group_name:
+        candidates.append(f"{ch_name}({group_name})")
+    for folder_name in candidates:
+        path = os.path.join(download_dir, comic_name, folder_name)
+        if os.path.isdir(path):
+            imgs = [f for f in os.listdir(path)
+                    if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png'))
+                    and os.path.isfile(os.path.join(path, f))]
+            if imgs:
+                return "unknown"  # 有图片但无 manifest 记录 → 无法判定完整性
     return "none"
 
 def safe_str(val, dft="???"):
@@ -1295,9 +1303,9 @@ class API:
     def profile(self):
         return self.get("/member/info")
     
-    def search(self, q, off=0, q_type=""):
+    def search(self, q, off=0, q_type="", **kw):
         return self.get("/search/comic", params={
-            "q": q, "q_type": q_type, "limit": PAGE_SIZE, "offset": off})
+            "q": q, "q_type": q_type, "limit": PAGE_SIZE, "offset": off}, **kw)
     
     def newest(self, off=0):
         """最新漫画 - 先试主域名 /comics，失败则回退到其他域名或 homeIndex"""
@@ -1528,23 +1536,63 @@ class API:
 
 
 # ============================================================
+# 打开的章节列表窗口注册表（用于下载完成后实时刷新缺页/已下载状态）
+# ============================================================
+_OPEN_DETAIL_WINDOWS = []
+
+def register_detail_window(win):
+    """注册一个打开的 DetailWindow（章节列表），供下载完成后统一通知刷新。"""
+    if win not in _OPEN_DETAIL_WINDOWS:
+        _OPEN_DETAIL_WINDOWS.append(win)
+
+def unregister_detail_window(win):
+    """窗口关闭时注销。"""
+    if win in _OPEN_DETAIL_WINDOWS:
+        try:
+            _OPEN_DETAIL_WINDOWS.remove(win)
+        except ValueError:
+            pass
+
+def refresh_open_detail_windows():
+    """通知所有仍处于打开状态的章节列表窗口重新渲染状态列（缺页/已下载/未下载）。
+    下载过程中（节流）与全部下载完成后都会调用，实现缺页状态的实时更新。"""
+    for win in list(_OPEN_DETAIL_WINDOWS):
+        try:
+            if win.winfo_exists():
+                win.after(0, win.refresh_status)
+        except Exception:
+            try:
+                _OPEN_DETAIL_WINDOWS.remove(win)
+            except Exception:
+                pass
+
+
+# ============================================================
 # Detail Window (popup) - uses ONLY pack geometry manager
 # ============================================================
 class DetailWindow(tk.Toplevel):
     def __init__(self, master, api, comic, loader, add_dl, download_dir="",
-                 reader_mode=None, reader_zoom=None, on_reader_change=None):
+                 reader_mode=None, reader_zoom=None, on_reader_change=None,
+                 remote_chapters=None, on_status_sync=None):
         super().__init__(master)
+        # 注册到全局窗口表，下载完成/进度变化时会收到刷新通知
+        register_detail_window(self)
         self.api = api
         self.comic = comic
         self.loader = loader
         self.add_dl = add_dl
         self.download_dir = download_dir
         self.chapters_data = []
+        # 远程章节数据（含 size 字段，用于缺页检测——与主界面共用同一数据源）
+        self.remote_chapters = remote_chapters or []
         self._manifest = {}  # pre-loaded manifest {ch_name: {expected, actual, status}}
         # 阅读器全局设置 + 父窗口回调（在线/本地阅读器统一同步）
         self._reader_mode_init = reader_mode
         self._reader_zoom_init = reader_zoom
         self._on_reader_change = on_reader_change
+        # 【补丁24】章节状态同步回调：_render 检测完每章状态后调用，
+        # 把已下载/缺页/未下载信息回传给主界面 local_comics 数据源
+        self._on_status_sync = on_status_sync
         self.title(f"{comic.get('name', '??')} - 章节列表")
         self.geometry("720x640")
         self.minsize(600, 480)
@@ -1645,15 +1693,17 @@ class DetailWindow(tk.Toplevel):
         tree_container.rowconfigure(0, weight=1)
         tree_container.columnconfigure(0, weight=1)
 
-        cols = ("#", "章节名", "分组")
+        cols = ("#", "章节名", "分组", "状态")
         self.ch_tree = ttk.Treeview(tree_container, columns=cols, show="headings",
                                     selectmode="extended", height=24)
         self.ch_tree.heading("#", text="#")
         self.ch_tree.column("#", width=45, anchor=tk.CENTER)
         self.ch_tree.heading("章节名", text="章节名")
-        self.ch_tree.column("章节名", width=420, anchor=tk.W)
+        self.ch_tree.column("章节名", width=380, anchor=tk.W)
         self.ch_tree.heading("分组", text="分组")
-        self.ch_tree.column("分组", width=120, anchor=tk.CENTER)
+        self.ch_tree.column("分组", width=100, anchor=tk.CENTER)
+        self.ch_tree.heading("状态", text="本地/状态")
+        self.ch_tree.column("状态", width=130, anchor=tk.CENTER)
 
         vsb = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self.ch_tree.yview)
         hsb = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=self.ch_tree.xview)
@@ -1663,9 +1713,15 @@ class DetailWindow(tk.Toplevel):
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
 
-        # tags: complete (gray, unselectable), incomplete (orange, selectable)
-        self.ch_tree.tag_configure("complete", foreground="#999", font=("Microsoft YaHei UI", 9, "italic"))
-        self.ch_tree.tag_configure("incomplete", foreground="#e65100")
+        # tags: 已下载/缺页/未下载/未匹配
+        self.ch_tree.tag_configure("complete", foreground="#2e7d32",
+                                   font=("Microsoft YaHei UI", 9))
+        self.ch_tree.tag_configure("incomplete", foreground="#e65100",
+                                   font=("Microsoft YaHei UI", 9, "bold"))
+        self.ch_tree.tag_configure("missing", foreground="#999",
+                                   font=("Microsoft YaHei UI", 9))
+        self.ch_tree.tag_configure("unknown", foreground="#1976d2",
+                                   font=("Microsoft YaHei UI", 9))
 
         # bind selection change to update counter
         self.ch_tree.bind("<<TreeviewSelect>>", self._on_sel_change)
@@ -2098,6 +2154,36 @@ class DetailWindow(tk.Toplevel):
     def _show_status(self, msg, color="#666"):
         self.lbl_status.config(text=msg, foreground=color)
 
+    def refresh_status(self):
+        """下载完成/进度变化时重渲染状态列（缺页/已下载/未下载）。
+        复用 _render 的统一算法（远程 size 对比本地图片数），与主界面一致。
+        会保留当前选中项。"""
+        try:
+            # 记录当前选中章节索引，刷新后尽量恢复
+            sel_idx = None
+            try:
+                sel = self.ch_tree.selection()
+                if sel:
+                    sel_idx = self.ch_tree.index(sel[0])
+            except Exception:
+                sel_idx = None
+            self._render()
+            if sel_idx is not None:
+                try:
+                    children = self.ch_tree.get_children()
+                    if 0 <= sel_idx < len(children):
+                        self.ch_tree.selection_set(children[sel_idx])
+                        self.ch_tree.see(children[sel_idx])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def destroy(self):
+        # 从全局窗口表注销，避免下载回调再引用已销毁窗口
+        unregister_detail_window(self)
+        super().destroy()
+
     def _render(self):
         for iid in self.ch_tree.get_children():
             self.ch_tree.delete(iid)
@@ -2138,60 +2224,190 @@ class DetailWindow(tk.Toplevel):
 
         total_complete = 0
         total_incomplete = 0
-        total_unknown = 0  # 有本地文件但无 manifest 记录
+        total_unknown = 0  # 有本地文件但无远程 size 数据
+        total_missing = 0  # 本地完全没有
+
+        # ===== 统一状态检测：用远程章节的 size 字段对比本地图片数（与主界面同一算法） =====
+        remote_size_map = {}
+        # 优先用主界面缓存的 remote_chapters（离线可用），否则用本窗口 API 拉取的 chapters_data（同样含 size）
+        _size_src = list(getattr(self, 'remote_chapters', []) or [])
+        if not _size_src:
+            _size_src = list(self.chapters_data or [])
+        for rc in _size_src:
+            if not isinstance(rc, dict):
+                continue
+            rn = rc.get("name", "")
+            sz = rc.get("size", 0)
+            if rn and isinstance(sz, int) and sz > 0:
+                remote_size_map[rn] = sz
+                grp = rc.get("_group_name", rc.get("_group", ""))
+                if grp:
+                    remote_size_map[f"{rn}({grp})"] = sz
+        has_remote_size = bool(remote_size_map)
+
         for i, ch in enumerate(self.chapters_data):
             ch_name = ch.get("name", "?")
-            status = _get_chapter_status(self.download_dir, comic_name, ch_name)
+            grp_name = ch.get("_group_name", "") or ch.get("_group", "")
+
+            # 缺省值：未下载
+            state_text = "❌ 未下载"
+            state_tag = "missing"
+            total_missing += 1
+            ch_display = ch_name
+
+            if has_remote_size:
+                # === 统一算法：用 remote_chapters[].size 对比本地图片数（与主界面一致） ===
+                exp = remote_size_map.get(ch_name, 0)
+                if grp_name and not exp:
+                    exp = remote_size_map.get(f"{ch_name}({grp_name})", 0)
+
+                # 查找本地实际图片数（检查两种文件夹名）
+                local_count = 0
+                candidates = [ch_name]
+                if grp_name:
+                    candidates.append(f"{ch_name}({grp_name})")
+                for folder_name in candidates:
+                    fpath = os.path.join(self.download_dir, comic_name, folder_name)
+                    if os.path.isdir(fpath):
+                        local_count = _count_images(fpath)
+                        if local_count > 0:
+                            break
+
+                if local_count > 0:
+                    total_missing -= 1
+                    if isinstance(exp, int) and exp > 0:
+                        if local_count >= exp:
+                            state_text = "✅ 已下载"
+                            state_tag = "complete"
+                            total_complete += 1
+                        else:
+                            deficit = exp - local_count
+                            state_text = f"⚠️ 缺页 ({local_count}/{exp})"
+                            state_tag = "incomplete"
+                            total_incomplete += 1
+                    else:
+                        # 有图但无远程 size 数据 → 待确认
+                        state_text = f"📦 本地{local_count}张"
+                        state_tag = "unknown"
+                        total_unknown += 1
+                # else: 保持 "❌ 未下载"
+            else:
+                # === 无 remote_chapters 时回退到原有 manifest/扫描逻辑 ===
+                status = _get_chapter_status(self.download_dir, comic_name, ch_name,
+                                             group_name=grp_name)
+                if status == "complete":
+                    state_text = "✅ 已下载"
+                    state_tag = "complete"
+                    total_complete += 1
+                    total_missing -= 1
+                elif status == "incomplete":
+                    rec = self._manifest.get(ch_name) or (
+                        self._manifest.get(f"{ch_name}({grp_name})") if grp_name else None
+                    ) or {}
+                    actual = rec.get("actual", 0)
+                    expected = rec.get("expected", 0)
+                    deficit_text = ""
+                    is_really_complete = False
+                    if isinstance(expected, int) and expected > 0 and isinstance(actual, int):
+                        diff = expected - actual
+                        if diff <= 0:
+                            is_really_complete = True
+                        else:
+                            deficit_text = f" 缺{diff}张"
+                    elif isinstance(actual, int) and actual > 0:
+                        deficit_text = f" 本地{actual}张"
+                    if is_really_complete:
+                        state_text = "✅ 已下载"
+                        state_tag = "complete"
+                        total_complete += 1
+                        total_missing -= 1
+                    else:
+                        state_text = f"⚠️ 缺页{deficit_text.strip()}"
+                        state_tag = "incomplete"
+                        total_incomplete += 1
+                        total_missing -= 1
+                elif status == "unknown":
+                    local_count = _count_images(os.path.join(self.download_dir, comic_name, ch_name))
+                    if local_count == 0 and grp_name:
+                        suffixed_dir = os.path.join(self.download_dir, comic_name, f"{ch_name}({grp_name})")
+                        if os.path.isdir(suffixed_dir):
+                            local_count = _count_images(suffixed_dir)
+                    state_text = f"📦 本地{local_count}张"
+                    state_tag = "unknown"
+                    total_unknown += 1
+                    total_missing -= 1
+
             iid = self.ch_tree.insert("", tk.END, values=(
                 i + 1,
-                ch_name,
-                ch.get("_group_name", "")
+                ch_display,
+                grp_name,
+                state_text
             ))
-            if status == "complete":
-                self.ch_tree.item(iid, tags=("complete",))
-                total_complete += 1
-            elif status == "incomplete":
-                rec = self._manifest.get(ch_name, {})
-                actual = rec.get("actual", 0)
-                expected = rec.get("expected", 0)
-                deficit = ""
-                is_really_complete = False
-                if isinstance(expected, int) and expected > 0 and isinstance(actual, int):
-                    diff = expected - actual
-                    if diff <= 0:
-                        # 实际张数 ≥ 预期 → 视为完整
-                        is_really_complete = True
-                    else:
-                        deficit = f" [缺{diff}张]"
-                elif isinstance(actual, int) and actual > 0:
-                    # unknown expected but has files → show local count
-                    deficit = f" [本地{actual}张]"
-                if is_really_complete:
-                    self.ch_tree.item(iid, tags=("complete",))
-                    total_complete += 1
-                else:
-                    self.ch_tree.item(iid, tags=("incomplete",),
-                                      values=(i + 1, f"{ch_name}{deficit}",
-                                              ch.get("_group_name", "")))
-                    total_incomplete += 1
-            elif status == "unknown":
-                # 有本地图片但无 manifest 记录 → 显示本地数量，不标记为不完整
-                local_count = _count_images(os.path.join(self.download_dir, comic_name, ch_name))
-                if local_count > 0:
-                    self.ch_tree.item(iid, values=(i + 1, f"{ch_name} [本地{local_count}张]",
-                                                  ch.get("_group_name", "")))
-                total_unknown += 1
-            # status == "none": normal, no tags
+            self.ch_tree.item(iid, tags=(state_tag,))
 
         parts = [f"已加载 {n} 个章节"]
         if total_complete:
-            parts.append(f"{total_complete} 已下载")
+            parts.append(f"{total_complete} ✅已下载")
         if total_incomplete:
-            parts.append(f"{total_incomplete} 不完整")
+            parts.append(f"{total_incomplete} ⚠️缺页")
         if total_unknown:
-            parts.append(f"{total_unknown} 待确认")
+            parts.append(f"{total_unknown} 📦待确认")
+        if total_missing:
+            parts.append(f"{total_missing} ❌未下载")
         self._show_status(" · ".join(parts), "#2e7d32")
         self.btn_dl.config(state=tk.NORMAL)
+
+        # 【补丁24】回调通知主界面：把章节列表检测到的已下载/缺页/未下载状态
+        # 同步回 local_comics 数据源，解决"打开在线详情后主界面不更新"的问题
+        if self._on_status_sync:
+            try:
+                # 收集每章的实际状态（用于回写 local_chapters + manifest）
+                ch_status_map = {}  # {ch_name: {"local_count": N, "tag": "complete"|...}}
+                for i, ch in enumerate(self.chapters_data):
+                    if not isinstance(ch, dict):
+                        continue
+                    cn = ch.get("name", "?")
+                    # 从树中读取已渲染的状态（_render 刚填入的）
+                    children = self.ch_tree.get_children()
+                    if i < len(children):
+                        vals = self.ch_tree.item(children[i], "values")
+                        if vals and len(vals) >= 4:
+                            state_text = vals[3]  # 第4列 = 状态列
+                            tag = "unknown"
+                            if "✅ 已下载" in state_text:
+                                tag = "complete"
+                            elif "⚠️ 缺页" in state_text:
+                                tag = "incomplete"
+                            elif "❌ 未下载" in state_text:
+                                tag = "missing"
+                            # 查本地实际图片数（_render 中已算过）
+                            lc = 0
+                            candidates = [cn]
+                            grp = ch.get("_group_name", "") or ch.get("_group", "")
+                            if grp:
+                                candidates.append(f"{cn}({grp})")
+                            for fn in candidates:
+                                fp = os.path.join(self.download_dir, self.comic.get("name", ""), fn)
+                                if os.path.isdir(fp):
+                                    lc = _count_images(fp)
+                                    if lc > 0:
+                                        break
+                            ch_status_map[cn] = {"local_count": lc, "tag": tag}
+
+                self._on_status_sync({
+                    "comic_name": self.comic.get("name", ""),
+                    "total_complete": total_complete,
+                    "total_incomplete": total_incomplete,
+                    "total_missing": total_missing,
+                    "total_unknown": total_unknown,
+                    "total_chapters": n,
+                    "chapter_status": ch_status_map,
+                    # 【补丁27】回传 remote_chapters（含 size 字段）给主界面
+                    # 确保主界面用同一份远程数据计算缺失/缺页
+                    "remote_chapters": self.remote_chapters or self.chapters_data,
+                })
+            except Exception:
+                pass
 
     def _on_right_click(self, event):
         """Right-click: show context menu for complete chapters (overwrite) or incomplete (retry)"""
@@ -2316,8 +2532,14 @@ class DetailWindow(tk.Toplevel):
             idx = self.ch_tree.index(iid)
             if idx < len(self.chapters_data):
                 # only add non-complete chapters
-                if "complete" not in self.ch_tree.item(iid, "tags"):
-                    self.add_dl(comic_name, pw, self.chapters_data[idx])
+                tags = self.ch_tree.item(iid, "tags") or ()
+                if "complete" not in tags:
+                    ch = self.chapters_data[idx]
+                    # 【补丁26】缺页/未下载章节用 force=True → 续传已有文件夹
+                    # 避免检测到文件夹有内容时误建「第6話(默認認)」重复文件夹
+                    _force = "incomplete" in tags or "missing" in tags
+                    kw = {"force": _force} if _force else {}
+                    self.add_dl(comic_name, pw, ch, **kw)
                     count += 1
         self.destroy()
         messagebox.showinfo("完成", f"已添加 {count} 个章节到下载队列")
@@ -2331,7 +2553,9 @@ class LocalDetailWindow(tk.Toplevel):
 
     def __init__(self, master, download_dir, comic_name, local_chapters,
                  api=None, path_word="", add_dl=None,
-                 reader_mode=None, reader_zoom=None, on_reader_change=None):
+                 reader_mode=None, reader_zoom=None, on_reader_change=None,
+                 on_match_callback=None, remote_chapters=None,
+                 on_status_sync=None):
         super().__init__(master)
         self.download_dir = download_dir
         self.comic_name = comic_name
@@ -2339,10 +2563,18 @@ class LocalDetailWindow(tk.Toplevel):
         self.api = api
         self.path_word = path_word
         self.add_dl = add_dl
+        # 远程章节数据（含 size 字段，用于缺页检测——与主界面共用同一数据源）
+        self.remote_chapters = remote_chapters or []
+        # 【补丁24】章节状态同步回调：DetailWindow 检测完每章状态后调用此回调，
+        # 把已下载/缺页/未下载信息回传给主界面 local_comics 数据源
+        self._on_status_sync = on_status_sync
         # 阅读器全局设置 + 父窗口回调（同步持久化）
         self._reader_mode_init = reader_mode
         self._reader_zoom_init = reader_zoom
         self._on_reader_change = on_reader_change
+        # 匹配回调：在线搜索成功后通知父窗口同步信息到 local_comics
+        self._on_match_callback = on_match_callback
+        self._btn_online = None  # _build_ui 中赋值
         self.pack_output_dir = ""
         self.pack_format = tk.StringVar(value="ZIP")
         self._pack_running = False
@@ -2415,8 +2647,9 @@ class LocalDetailWindow(tk.Toplevel):
         tk.Label(info, text=self.comic_name, font=("Microsoft YaHei UI", 14, "bold")).pack(side=tk.LEFT)
         tk.Label(info, text=f"  已下载 {len(self.local_chapters)} 话", font=("", 10), foreground="#666").pack(side=tk.LEFT, padx=(8, 0))
 
-        if self.path_word:
-            ttk.Button(info, text="查看在线详情", command=self._open_online).pack(side=tk.RIGHT)
+        # 始终显示「打开在线详情」按钮（未匹配时点击会自动搜索匹配）
+        self._btn_online = ttk.Button(info, text="打开在线详情", command=self._open_online)
+        self._btn_online.pack(side=tk.RIGHT)
 
         # 元数据信息行（别名/作者/状态/热度/题材/更新）
         self.meta_frame = tk.Frame(f)
@@ -3233,12 +3466,137 @@ class LocalDetailWindow(tk.Toplevel):
         reader.focus_set()
     
     def _open_online(self):
-        if not self.path_word:
+        """打开在线详情（未匹配时自动搜索漫画名并同步匹配结果）"""
+        if self.path_word:
+            # 已有 path_word，直接打开在线详情
+            comic = {"name": self.comic_name, "path_word": self.path_word, "uuid": ""}
+            DetailWindow(self.master, self.api, comic, None, self.add_dl, self.download_dir,
+                         reader_mode=self._reader_mode_init, reader_zoom=self._reader_zoom_init,
+                         on_reader_change=self._on_reader_change,
+                         remote_chapters=self.remote_chapters,
+                         on_status_sync=self._on_status_sync)
             return
-        comic = {"name": self.comic_name, "path_word": self.path_word, "uuid": ""}
-        DetailWindow(self.master, self.api, comic, None, self.add_dl, self.download_dir,
-                     reader_mode=self._reader_mode_init, reader_zoom=self._reader_zoom_init,
-                     on_reader_change=self._on_reader_change)
+
+        # 未匹配 — 按漫画名搜索在线匹配
+        self._btn_online.config(state="disabled", text="搜索中...")
+        threading.Thread(target=self._search_and_open_online, daemon=True).start()
+
+    def _search_and_open_online(self):
+        """后台搜索漫画名 → 匹配成功后打开详情 + 回调同步信息到父窗口。
+
+        使用 api.search() 走 curl.exe（与扫描本地相同的请求方式），
+        确保 TLS 指纹一致、headers 完整，搜索结果可靠。
+        """
+        # 确保按钮最终一定会恢复（无论成功/失败/异常）
+        def _reset_btn(text="打开在线详情"):
+            try:
+                if self.winfo_exists():
+                    self._btn_online.config(state="normal", text=text)
+            except Exception:
+                pass
+
+        try:
+            _api_obj = self.api
+            if not _api_obj:
+                _reset_btn()
+                return
+
+            # 直接使用 api.search()（走 curl.exe，TLS 指纹和 headers 与扫描完全一致）
+            # _curl 已剥离 results 包装层
+            result = _api_obj.search(self.comic_name, 0)
+            items = result.get("list", []) if isinstance(result, dict) else []
+
+            if not items:
+                self.after(0, lambda: (
+                    _reset_btn(),
+                    messagebox.showinfo("未找到", f"未找到「{self.comic_name}」的在线匹配\n请尝试手动在搜索页查找")))
+                return
+
+            # 精确匹配或取第一个结果
+            best = None
+            for c in items:
+                if c.get("name", "") == self.comic_name or c.get("name", "") == self.comic_name.replace(" ", ""):
+                    best = c
+                    break
+            if not best:
+                best = items[0]
+
+            pw = best.get("path_word", "")
+            uuid = best.get("uuid", "")
+            cover = best.get("cover", "")
+
+            # 拉取远程章节列表（同步回主界面用）
+            remote_chapters = []
+            try:
+                ch_list = _api_obj.chapters(pw)
+                if isinstance(ch_list, dict):
+                    groups = ch_list.get("groups", {})
+                    if groups:
+                        seen_total = ch_list.get("total")
+                        for gp_name, gp_data in groups.items():
+                            off = 0
+                            while True:
+                                try:
+                                    ch_result = _api_obj.chapters(pw, gp_name, off=off)
+                                    if isinstance(ch_result, dict):
+                                        chs = ch_result.get("list", [])
+                                    else:
+                                        chs = []
+                                    if not chs:
+                                        break
+                                    for ch in chs:
+                                        ch["_group_name"] = gp_name
+                                    remote_chapters.extend(chs)
+                                    off += len(chs)
+                                    if seen_total is not None and len(remote_chapters) >= seen_total:
+                                        break
+                                    import time as _t; _t.sleep(0.3)
+                                except Exception:
+                                    break
+                    else:
+                        remote_chapters = ch_list.get("list", []) or []
+                elif isinstance(ch_list, list):
+                    remote_chapters = ch_list
+            except Exception:
+                pass
+
+            # 构造完整漫画对象（含基本信息+远程章节）
+            matched_comic = {
+                "name": best.get("name", self.comic_name),
+                "path_word": pw,
+                "uuid": uuid,
+                "cover_url": cover,
+                "remote_chapters": remote_chapters,
+            }
+
+            # 同步回本地库存（通过回调通知父窗口）
+            cb = getattr(self, '_on_match_callback', None)
+            if cb:
+                cb(matched_comic)
+
+            # 打开在线详情窗口
+            self.after(0, lambda mc=matched_comic: (
+                _reset_btn(),
+                DetailWindow(self.master, self.api, mc, None, self.add_dl, self.download_dir,
+                             reader_mode=self._reader_mode_init, reader_zoom=self._reader_zoom_init,
+                             on_reader_change=self._on_reader_change,
+                             on_status_sync=self._on_status_sync)))
+
+        except Exception as e:
+            err_str = str(e)
+            # 识别常见错误并给出友好提示
+            if "210" in err_str or "限制" in err_str:
+                self.after(0, lambda: (
+                    _reset_btn(),
+                    messagebox.showwarning("受限", "当前 IP 被风控限制(210)\n请稍后重试或切换 API 域名")))
+            elif "连接失败" in err_str or "不可达" in err_str:
+                self.after(0, lambda: (
+                    _reset_btn(),
+                    messagebox.showerror("连接失败", f"无法连接 API 服务器:\n{err_str}\n\n请检查网络或切换 API 域名")))
+            else:
+                self.after(0, lambda err=err_str: (
+                    _reset_btn(),
+                    messagebox.showerror("搜索失败", f"搜索在线漫画时出错:\n{err}")))
 
 
 # ============================================================
@@ -4582,6 +4940,7 @@ class App:
         self.custom_apis = {}  # 用户自定义 API（非内置）
         self.api = API()
         self.download_dir = os.path.join(os.path.expanduser("~"), "Downloads", "CopyManga")
+        self.cover_dir = ""  # 封面缓存目录（空=默认 download_dir/_covers/）
         self.high_quality = tk.BooleanVar(value=True)
 
         # download settings
@@ -4773,6 +5132,7 @@ class App:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     c = json.load(f)
                     self.download_dir = c.get("download_dir", self.download_dir)
+                    self.cover_dir = c.get("cover_dir", "")
                     self.high_quality.set(c.get("high_quality", True))
                     self.dl_concurrent.set(c.get("dl_concurrent", 2))
                     self.dl_img_workers.set(c.get("dl_img_workers", 4))
@@ -4818,6 +5178,7 @@ class App:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump({
                     "download_dir": self.download_dir,
+                    "cover_dir": self.cover_dir,
                     "high_quality": self.high_quality.get(),
                     "dl_concurrent": self.dl_concurrent.get(),
                     "dl_img_workers": self.dl_img_workers.get(),
@@ -5072,7 +5433,10 @@ class App:
         def worker():
             for iid, item in zip(iids, items):
                 # 检查是否已有足够数据
-                vals = tree.item(iid, "values") if iid else ()
+                try:
+                    vals = tree.item(iid, "values") if iid else ()
+                except tk.TclError:
+                    continue  # 该行已被删除（tree 被并发修改），跳过
                 if len(vals) > COL_STATUS and vals[COL_STATUS] and vals[COL_TYPES]:
                     continue  # 已有完整数据，跳过
                 enrich_one(iid, item)
@@ -5226,21 +5590,31 @@ class App:
         self.lbl_dir.grid(row=2, column=0, sticky=tk.W, padx=(0, 10), columnspan=2)
         ttk.Button(sf, text="更改", command=self._pick_dir).grid(row=2, column=2, sticky=tk.W)
 
-        ttk.Label(sf, text="画质：").grid(row=3, column=0, sticky=tk.W, pady=(12, 0))
+        # 封面缓存目录
+        ttk.Label(sf, text="封面目录：").grid(row=3, column=0, sticky=tk.W, pady=(8, 0))
+        self.lbl_cover_dir = ttk.Label(sf,
+            text=self.cover_dir if self.cover_dir else f"(默认) {os.path.join(self.download_dir, '_covers')}",
+            foreground="#666", wraplength=400)
+        self.lbl_cover_dir.grid(row=4, column=0, sticky=tk.W, padx=(0, 10), columnspan=2)
+        ttk.Button(sf, text="选择", command=self._pick_cover_dir).grid(row=4, column=2, sticky=tk.W)
+        ttk.Button(sf, text="重置", command=self._reset_cover_dir,
+                   width=6).grid(row=4, column=3, sticky=tk.W, padx=(4, 0))
+
+        ttk.Label(sf, text="画质：").grid(row=5, column=0, sticky=tk.W, pady=(12, 0))
         ttk.Checkbutton(sf, text="高清画质", variable=self.high_quality,
-                        command=self._save_config).grid(row=3, column=1, sticky=tk.W, pady=(12, 0), columnspan=2)
+                        command=self._save_config).grid(row=5, column=1, sticky=tk.W, pady=(12, 0), columnspan=2)
 
         # 自动回退域名开关
-        ttk.Label(sf, text="域名回退：").grid(row=4, column=0, sticky=tk.W, pady=(12, 0))
+        ttk.Label(sf, text="域名回退：").grid(row=6, column=0, sticky=tk.W, pady=(12, 0))
         ttk.Checkbutton(sf, text="自动尝试下一个域名 (关闭则仅使用上方选中的API)",
                         variable=self.enable_fallback,
-                        command=self._on_fallback_toggle).grid(row=4, column=1, sticky=tk.W, pady=(12, 0), columnspan=2)
+                        command=self._on_fallback_toggle).grid(row=6, column=1, sticky=tk.W, pady=(12, 0), columnspan=2)
 
         # 完成弹窗开关
-        ttk.Label(sf, text="完成提示：").grid(row=5, column=0, sticky=tk.W, pady=(12, 0))
+        ttk.Label(sf, text="完成提示：").grid(row=7, column=0, sticky=tk.W, pady=(12, 0))
         ttk.Checkbutton(sf, text="下载全部完成后弹窗提示",
                         variable=self.show_done_popup,
-                        command=self._save_config).grid(row=5, column=1, sticky=tk.W, pady=(12, 0), columnspan=2)
+                        command=self._save_config).grid(row=7, column=1, sticky=tk.W, pady=(12, 0), columnspan=2)
 
         # ===== 阅读器设置 =====
         rf = ttk.LabelFrame(self.acct_frame, text="阅读器设置", padding=14)
@@ -6097,7 +6471,28 @@ class App:
         if d:
             self.download_dir = d
             self.lbl_dir.config(text=d)
+            # 封面目录标签也更新（如果用的是默认路径）
+            if not self.cover_dir:
+                self.lbl_cover_dir.config(text=f"(默认) {os.path.join(d, '_covers')}")
             self._save_config()
+
+    def _pick_cover_dir(self):
+        """选择封面缓存目录"""
+        default_dir = os.path.join(self.download_dir, "_covers")
+        initial = self.cover_dir if self.cover_dir else default_dir
+        d = filedialog.askdirectory(title="选择封面缓存目录", initialdir=initial)
+        if d:
+            self.cover_dir = d
+            self.lbl_cover_dir.config(text=d)
+            os.makedirs(d, exist_ok=True)
+            self._save_config()
+
+    def _reset_cover_dir(self):
+        """重置封面目录为默认路径"""
+        self.cover_dir = ""
+        default_path = os.path.join(self.download_dir, "_covers")
+        self.lbl_cover_dir.config(text=f"(默认) {default_path}")
+        self._save_config()
 
     # ================================================================
     # Page 1 - Discover
@@ -6878,7 +7273,8 @@ class App:
 
         # queue tree
         cols = ("漫画", "章节", "状态", "进度")
-        self.tree_dl = ttk.Treeview(f, columns=cols, show="headings", height=16)
+        self.tree_dl = ttk.Treeview(f, columns=cols, show="headings", height=16,
+                                     selectmode="extended")
         self.tree_dl.heading("漫画", text="漫画", command=lambda: self._dl_sort_by("comic"))
         self.tree_dl.heading("章节", text="章节", command=lambda: self._dl_sort_by("chapter"))
         self.tree_dl.heading("状态", text="状态", command=lambda: self._dl_sort_by("status"))
@@ -6929,51 +7325,79 @@ class App:
     def _page_local(self):
         f = ttk.Frame(self.nb, padding=10)
         f.columnconfigure(0, weight=1)
-        f.rowconfigure(2, weight=1)
+        f.rowconfigure(3, weight=1)
 
-        # ===== Row 0: 操作按钮 + 筛选/搜索 =====
-        r0 = ttk.Frame(f); r0.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        # ===== Row 0: 操作按钮 + 搜索 + 筛选（主操作行）=====
+        r0 = ttk.Frame(f); r0.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        r0.columnconfigure(3, weight=1)  # 搜索框列自动扩展
 
         # 左侧: 操作按钮
         ttk.Button(r0, text="扫描本地", command=self._local_scan_start,
-                   width=12).pack(side=tk.LEFT, padx=(0, 6))
+                   width=10).grid(row=0, column=0, padx=(0, 4), sticky="w")
         ttk.Button(r0, text="更新选中", command=self._local_update_selected,
-                   width=12).pack(side=tk.LEFT, padx=(0, 6))
+                   width=10).grid(row=0, column=1, padx=(0, 4), sticky="w")
         ttk.Button(r0, text="全部更新", command=self._local_update_all,
-                   width=12).pack(side=tk.LEFT, padx=(0, 16))
+                   width=10).grid(row=0, column=2, padx=(0, 12), sticky="w")
 
-        # 中间: 搜索框
-        ttk.Label(r0, text="搜索：").pack(side=tk.LEFT)
+        # 中间: 搜索框（自动伸缩）
+        ttk.Label(r0, text="搜索：").grid(row=0, column=3, padx=(0, 2), sticky="w")
         self.local_search_var = tk.StringVar()
         self.local_search_var.trace_add("write", lambda *_args: self._local_apply_filter())
-        self.ent_local_search = ttk.Entry(r0, textvariable=self.local_search_var, width=18)
-        self.ent_local_search.pack(side=tk.LEFT, padx=(2, 12))
+        self.ent_local_search = ttk.Entry(r0, textvariable=self.local_search_var, width=16)
+        self.ent_local_search.grid(row=0, column=4, sticky="ew", padx=(2, 10))
 
-        # 右侧: 状态筛选
-        ttk.Label(r0, text="状态：").pack(side=tk.LEFT)
+        # 右侧: 状态 + 分类筛选
+        ttk.Label(r0, text="状态：").grid(row=0, column=5, padx=(0, 2), sticky="e")
         self.local_status_var = tk.StringVar(value="全部")
         self.cb_local_status = ttk.Combobox(r0, textvariable=self.local_status_var,
                                              values=["全部", "连载中", "已完结"],
-                                             state="readonly", width=8)
-        self.cb_local_status.pack(side=tk.LEFT, padx=(2, 12))
+                                             state="readonly", width=7)
+        self.cb_local_status.grid(row=0, column=6, padx=(2, 8))
         self.cb_local_status.bind("<<ComboboxSelected>>", lambda e: self._local_apply_filter())
 
-        # 分类筛选 (动态填充)
-        ttk.Label(r0, text="分类：").pack(side=tk.LEFT)
+        ttk.Label(r0, text="分类：").grid(row=0, column=7, padx=(0, 2), sticky="e")
         self.local_category_var = tk.StringVar(value="全部")
         self.cb_local_category = ttk.Combobox(r0, textvariable=self.local_category_var,
-                                               values=["全部"], state="readonly", width=10)
-        self.cb_local_category.pack(side=tk.LEFT, padx=(2, 12))
+                                               values=["全部"], state="readonly", width=9)
+        self.cb_local_category.grid(row=0, column=8, padx=(2, 0))
         self.cb_local_category.bind("<<ComboboxSelected>>", lambda e: self._local_apply_filter())
 
-        # ===== Row 1: 统计标签 =====
-        r1 = ttk.Frame(f); r1.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        # ===== Row 1: 辅助操作行（下载封面 + 视图切换）=====
+        r1_aux = ttk.Frame(f); r1_aux.grid(row=1, column=0, sticky="ew", pady=(2, 4))
+        r1_aux.columnconfigure(0, weight=1)  # 左侧弹性空间
+
+        # 左侧: 下载封面
+        ttk.Button(r1_aux, text="下载封面", command=self._local_download_covers,
+                   width=9).pack(side=tk.LEFT)
+
+        # 右侧: 视图切换
+        view_frame = ttk.Frame(r1_aux); view_frame.pack(side=tk.RIGHT)
+        ttk.Label(view_frame, text="视图：").pack(side=tk.LEFT, padx=(0, 2))
+        self.local_view_var = tk.StringVar(value="列表")
+        self.cb_local_view = ttk.Combobox(view_frame, textvariable=self.local_view_var,
+                                          values=["列表", "网格"], state="readonly", width=6)
+        self.cb_local_view.pack(side=tk.LEFT)
+        self.cb_local_view.bind("<<ComboboxSelected>>", lambda e: self._local_switch_view())
+
+        # ===== Row 2: 统计标签 =====
+        r1 = ttk.Frame(f); r1.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         self.lbl_local_count = ttk.Label(r1, text="点击「扫描本地」开始", foreground="#666")
         self.lbl_local_count.pack(side=tk.LEFT)
 
-        # ===== Row 2: 树形列表（完整元数据列）=====
+        # ===== Row 3: 列表 / 网格 双视图容器 =====
+        self.local_views = ttk.Frame(f)
+        self.local_views.grid(row=3, column=0, sticky="nsew")
+        self.local_views.rowconfigure(0, weight=1)
+        self.local_views.columnconfigure(0, weight=1)
+
+        # --- 列表视图（Treeview）---
+        self.local_list_frame = ttk.Frame(self.local_views)
+        self.local_list_frame.grid(row=0, column=0, sticky="nsew")
+        self.local_list_frame.rowconfigure(0, weight=1)
+        self.local_list_frame.columnconfigure(0, weight=1)
+
         cols = ("漫画名", "作者", "本地", "远程", "状态", "热度", "题材", "更新", "缺失/新章节")
-        self.tree_local = ttk.Treeview(f, columns=cols, show="headings",
+        self.tree_local = ttk.Treeview(self.local_list_frame, columns=cols, show="headings",
                                        selectmode="browse", height=20)
         for c in cols:
             self.tree_local.heading(c, text=c)
@@ -6987,37 +7411,324 @@ class App:
         self.tree_local.column("更新", width=85, anchor=tk.CENTER)
         self.tree_local.column("缺失/新章节", width=200)
 
-        vsb = ttk.Scrollbar(f, orient=tk.VERTICAL, command=self.tree_local.yview)
-        hsb = ttk.Scrollbar(f, orient=tk.HORIZONTAL, command=self.tree_local.xview)
+        vsb = ttk.Scrollbar(self.local_list_frame, orient=tk.VERTICAL, command=self.tree_local.yview)
+        hsb = ttk.Scrollbar(self.local_list_frame, orient=tk.HORIZONTAL, command=self.tree_local.xview)
         self.tree_local.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
 
-        self.tree_local.grid(row=2, column=0, sticky="nsew")
-        vsb.grid(row=2, column=1, sticky="ns")
-        hsb.grid(row=3, column=0, sticky="ew")
+        self.tree_local.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
 
         # double-click to open detail
         self.tree_local.bind("<Double-1>", self._local_on_double_click)
-        # right-click: show API diff diagnostic
+        # right-click: show context menu
         self.tree_local.bind("<Button-3>", self._local_on_rightclick)
+        # single-click on "缺失/新章节" column → scan single comic for remote comparison
+        self.tree_local.bind("<Button-1>", self._local_on_single_click)
+
+        # --- 网格视图（封面墙）---
+        self.local_grid_frame = ttk.Frame(self.local_views)
+        self.local_grid_frame.rowconfigure(0, weight=1)
+        self.local_grid_frame.columnconfigure(0, weight=1)
+        self.local_grid_canvas = tk.Canvas(self.local_grid_frame, bg="#ffffff",
+                                           highlightthickness=0)
+        self.local_grid_scroll = ttk.Scrollbar(self.local_grid_frame, orient=tk.VERTICAL,
+                                               command=self.local_grid_canvas.yview)
+        self.local_grid_canvas.configure(yscrollcommand=self.local_grid_scroll.set)
+        self.local_grid_canvas.grid(row=0, column=0, sticky="nsew")
+        self.local_grid_scroll.grid(row=0, column=1, sticky="ns")
+        self.local_grid_inner = ttk.Frame(self.local_grid_canvas)
+        self.local_grid_canvas.create_window((0, 0), window=self.local_grid_inner,
+                                             anchor="nw", tags="inner")
+        self.local_grid_canvas.bind("<Configure>", self._local_grid_on_configure)
+        self._cover_cache = {}        # {comic_name: (mtime, PhotoImage)}
+        self._grid_card_map = {}      # {comic_name: card Frame}
+        self._grid_cards = []         # 当前筛选后的漫画列表
+        self._grid_last_width = 0
+
+        # 初始显示列表视图
+        self._local_switch_view()
+
+        # 打开本地库存 Tab 时自动快速加载（纯本地，秒开）
+        self.root.after(200, self._local_quick_load)
 
         return f
 
-    def _local_scan_start(self):
+    # ---- 本地库存 JSON 缓存（重启直接加载，无需重扫）----
+    def _local_cache_path(self):
+        """本地库存 JSON 缓存路径：download_dir/_local_comics_cache.json"""
+        try:
+            return os.path.join(self.download_dir, "_local_comics_cache.json")
+        except Exception:
+            return None
+
+    def _save_local_cache(self):
+        """将当前 self.local_comics 全部扫描结果保存为 JSON 缓存。
+        下次启动时直接从此文件加载，无需重扫磁盘或重新 API 调用。
+
+        保存字段：name/path_word/uuid/matched/comic_author/comic_status/
+        comic_popular/comic_types/comic_updated/comic_alias/cover_url/
+        local_n/local_count/remote_chapters(local_count字段)/
+        missing_names/downloadable/duplicate_display/local_chapters/scanned_at
+        """
+        import threading as _t
+        # 异步保存（避免阻塞 UI 线程）
+        def _do_save():
+            try:
+                cache_path = self._local_cache_path()
+                if not cache_path:
+                    return
+                comics_data = []
+                for c in self.local_comics:
+                    if not isinstance(c, dict):
+                        continue
+                    # 不保存 size/uuid 等大字段，仅保留必需的
+                    entry = {
+                        "name": c.get("name", ""),
+                        "path_word": c.get("path_word", ""),
+                        "uuid": c.get("uuid", ""),
+                        "matched": bool(c.get("matched", False)),
+                        "comic_author": c.get("comic_author", ""),
+                        "comic_status": c.get("comic_status", ""),
+                        "comic_popular": c.get("comic_popular", ""),
+                        "comic_types": c.get("comic_types", []) or [],
+                        "comic_updated": c.get("comic_updated", ""),
+                        "comic_alias": c.get("comic_alias", ""),
+                        "cover_url": c.get("cover_url", ""),
+                        "local_n": c.get("local_n", c.get("local_count", 0)),
+                        "local_count": c.get("local_count", 0),
+                        "remote_chapters_count": len(c.get("remote_chapters", []) or []),
+                        "missing_names": c.get("_missing_names", []) or [],
+                        "downloadable": c.get("_downloadable", []) or [],
+                        "duplicate_display": c.get("_duplicate_display", []) or [],
+                        "local_chapters": c.get("local_chapters", {}) or {},
+                        "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    comics_data.append(entry)
+                data = {
+                    "version": 1,
+                    "last_scan": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "download_dir": self.download_dir,
+                    "comics": comics_data,
+                }
+                os.makedirs(self.download_dir, exist_ok=True)
+                # 写入临时文件再 rename（避免半写入损坏）
+                tmp_path = cache_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                if os.path.exists(cache_path):
+                    os.remove(cache_path)
+                os.rename(tmp_path, cache_path)
+            except Exception as e:
+                try:
+                    print(f"  save local cache failed: {e}")
+                except Exception:
+                    pass
+        _t.Thread(target=_do_save, daemon=True).start()
+
+    def _load_local_cache(self):
+        """从 JSON 缓存加载本地库存数据。
+        返回 list[comic_dict] 或 None（缓存不存在/失败）
+        字段与 self.local_comics 兼容（缺失字段回退到空值）。
+        """
+        try:
+            cache_path = self._local_cache_path()
+            if not cache_path or not os.path.exists(cache_path):
+                return None
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or data.get("version") != 1:
+                return None
+            # 验证 download_dir 匹配（避免不同下载目录的缓存混淆）
+            if data.get("download_dir") != self.download_dir:
+                return None
+            comics_data = data.get("comics", [])
+            if not isinstance(comics_data, list):
+                return None
+            result = []
+            for entry in comics_data:
+                if not isinstance(entry, dict):
+                    continue
+                comic = {
+                    "name": entry.get("name", ""),
+                    "path_word": entry.get("path_word", ""),
+                    "uuid": entry.get("uuid", ""),
+                    "matched": entry.get("matched", False),
+                    "comic_author": entry.get("comic_author", ""),
+                    "comic_status": entry.get("comic_status", ""),
+                    "comic_popular": entry.get("comic_popular", ""),
+                    "comic_types": entry.get("comic_types", []) or [],
+                    "comic_updated": entry.get("comic_updated", ""),
+                    "comic_alias": entry.get("comic_alias", ""),
+                    "cover_url": entry.get("cover_url", ""),
+                    "local_n": entry.get("local_n", 0),
+                    "local_count": entry.get("local_count", 0),
+                    "local_chapters": entry.get("local_chapters", {}) or {},
+                    # remote_chapters 不存在 → 标记需要扫描（保留空列表）
+                    "remote_chapters": [],
+                    "missing_chapters": [],
+                    "incomplete_chapters": [],
+                    "_missing_names": entry.get("missing_names", []) or [],
+                    "_downloadable": entry.get("downloadable", []) or [],
+                    "_duplicate_display": entry.get("duplicate_display", []) or [],
+                    "_cache_loaded": True,
+                    "_scanned_at": entry.get("scanned_at", ""),
+                }
+                # 显示用的 remote_n：根据 saved count 推算
+                saved_rn = entry.get("remote_chapters_count", 0)
+                if entry.get("matched") and saved_rn > 0:
+                    # 设置 matched + 保留一个标记表示曾经扫描过
+                    comic["remote_n_cached"] = saved_rn
+                result.append(comic)
+            return result
+        except Exception:
+            return None
+
+    # ---- 快速加载（纯本地，打开即显示）----
+    def _local_quick_load(self):
+        """纯本地扫描：只读下载目录，不调API。秒开显示漫画列表+封面。
+        点击「扫描本地」才做完整在线比对。"""
         if getattr(self, '_local_scanning', False):
+            return  # 正在完整扫描中，跳过
+        self._status("正在加载本地漫画...")
+        self.lbl_local_count.config(text="加载中...")
+        threading.Thread(target=self._local_quick_load_worker, daemon=True).start()
+
+    def _local_quick_load_worker(self):
+        """快速加载工作线程：优先从 JSON 缓存加载（包含元数据），回退纯本地扫描"""
+        if not os.path.isdir(self.download_dir):
+            self.root.after(0, lambda: (
+                self._status("下载目录不存在"),
+                self.lbl_local_count.config(text="目录不存在")))
+            return
+
+        # ---- 优先：JSON 缓存（含完整扫描数据）----
+        cached = self._load_local_cache()
+        if cached:
+            # 验证：本地目录是否还匹配（防止用户中途切换 download_dir）
+            local_names = set()
+            try:
+                for entry in os.scandir(self.download_dir):
+                    if entry.is_dir() and not entry.name.startswith("_") and not entry.name.startswith("."):
+                        local_names.add(entry.name)
+            except Exception:
+                pass
+            # 过滤掉本地已删除的漫画条目
+            cached = [c for c in cached if c.get("name") in local_names]
+            if cached:
+                self.local_comics = cached
+                last_scan = cached[0].get("_scanned_at", "未知") if cached else "未知"
+                total = len(cached)
+                self.root.after(0, lambda t=total, ls=last_scan: (
+                    self._local_apply_filter(),
+                    self._status(f"已加载 {t} 部本地漫画 (上次扫描: {ls})"),
+                    self.lbl_local_count.config(text=f"共 {t} 部 (从缓存加载)")))
+                return
+
+        # ---- 回退：纯本地扫描（首次启动/缓存损坏）----
+        self.local_comics = []
+        IMG_EXTS = (".webp", ".jpg", ".jpeg", ".png")
+        local_data = []  # [(name, chapter_count, chapters_dict)]
+
+        try:
+            for entry in sorted(os.scandir(self.download_dir), key=lambda e: e.name.lower()):
+                if entry.name.startswith("_") or entry.name.startswith("."):
+                    continue
+                if not entry.is_dir():
+                    continue
+                chapters = {}
+                for ch_entry in sorted(os.scandir(entry.path), key=lambda e: e.name.lower()):
+                    if not ch_entry.is_dir():
+                        continue
+                    img_count = 0
+                    for f_entry in os.scandir(ch_entry.path):
+                        if f_entry.is_file() and f_entry.name.lower().endswith(IMG_EXTS):
+                            img_count += 1
+                    if img_count > 0:
+                        chapters[ch_entry.name] = img_count
+                if chapters:
+                    local_data.append((entry.name, len(chapters), chapters))
+        except Exception as e:
+            self.root.after(0, lambda: (
+                self._status(f"加载失败: {e}"),
+                self.lbl_local_count.config(text="加载出错")))
+            return
+
+        total = len(local_data)
+        if total == 0:
+            self.root.after(0, lambda: (
+                self._status("未找到本地漫画"),
+                self.lbl_local_count.config(text=f"目录: {self.download_dir}")))
+            return
+
+        # 构建基本 comic 对象（从 manifest 恢复已有元数据）
+        for idx, (name, ch_count, chapters) in enumerate(local_data):
+            # 尝试从 manifest 读取之前扫描保存的元数据
+            man = {}
+            try:
+                man = _load_dm_manifest(self.download_dir, name)
+            except Exception:
+                pass
+            comic = {
+                "name": name,
+                "path_word": man.get("path_word", ""),
+                "uuid": "",
+                "local_chapters": chapters,
+                "remote_chapters": [],
+                "missing_chapters": [],
+                "incomplete_chapters": [],
+                "matched": bool(man.get("path_word", "")),  # 有 path_word 说明之前匹配过
+                "local_count": ch_count,
+                "comic_status": man.get("comic_status", ""),
+                "comic_types": man.get("comic_types", []) or [],
+                "comic_author": man.get("comic_author", ""),
+                "comic_popular": man.get("comic_popular", ""),
+                "comic_updated": man.get("comic_updated", ""),
+                "cover_url": man.get("cover_url", ""),
+            }
+            self.local_comics.append(comic)
+
+        # 填充树视图
+        self.root.after(0, lambda t=total: (
+            self._local_apply_filter(),
+            self._status(f"已加载 {t} 部本地漫画 (点击「扫描本地」检查更新)"),
+            self.lbl_local_count.config(text=f"共 {t} 部本地漫画")))
+
+    # ---- 完整扫描（含在线比对）----
+    def _local_scan_start(self):
+        # 检查上一次扫描线程是否真的还在运行（防止崩溃后标志卡死）
+        _old_thread = getattr(self, '_local_scan_thread', None)
+        if _old_thread and _old_thread.is_alive():
             self._status("扫描已在运行中...")
             return
+        # 上次线程已死或不存在 → 重置标志允许重新扫描
+        self._local_scanning = False
         self._local_scanning = True
-        self._status("正在扫描本地漫画...")
-        self.lbl_local_count.config(text="扫描中...")
-        self.tree_local.delete(*self.tree_local.get_children())
-        threading.Thread(target=self._local_scan_worker, daemon=True).start()
+        self._status("正在检查更新...")
+        self.lbl_local_count.config(text="检查更新中...")
+        # 保存线程引用用于下次检查
+        t = threading.Thread(target=self._local_scan_worker, daemon=True)
+        self._local_scan_thread = t
+        t.start()
 
     def _local_scan_worker(self):
-        self.local_comics = []
+        # 增量模式：保留快速加载的数据，原地更新每行
+        # 构建名称→索引映射（用于就地更新已有条目）
+        existing_map = {c["name"]: i for i, c in enumerate(self.local_comics)}
+        # 构建树行名称→iid 映射（用于原地更新树行）
+        tree_iids = {}
+        for iid in self.tree_local.get_children():
+            vals = self.tree_local.item(iid, "values")
+            if vals and len(vals) > 0:
+                tree_iids[vals[0]] = iid  # 漫画名作为key
+        scanned_names = set()  # 本次扫描到的名称
+        updated_indices = []   # 被更新的索引（用于刷新）
+        self._grid_dirty = False  # 网格刷新标记（扫描过程中不逐行重建）
 
         if not os.path.isdir(self.download_dir):
             self.root.after(0, lambda: (
                 self._status("下载目录不存在"), self.lbl_local_count.config(text="目录不存在")))
+            self._local_scanning = False
             return
 
         IMG_EXTS = (".webp", ".jpg", ".jpeg", ".png")
@@ -7091,15 +7802,31 @@ class App:
                 self._status(f"比对中: {n} ({i+1}/{t})"),
                 self.lbl_local_count.config(text=f"比对中... {i+1}/{t}")))
 
+            # 继承已有条目的元数据（作为 API 失败时的 fallback）
+            # existing_map 是 {name: int索引}，需通过索引取 comic dict
+            old_comic = self.local_comics[existing_map[name]] if name in existing_map else None
             comic = {
-                "name": name, "path_word": "", "uuid": "",
-                "local_chapters": chapters, "remote_chapters": [],
-                "missing_chapters": [], "incomplete_chapters": [],
+                "name": name,
+                "path_word": old_comic.get("path_word", "") if old_comic else "",
+                "uuid": "",
+                "local_chapters": chapters,
+                "remote_chapters": [],
+                "missing_chapters": [],
+                "incomplete_chapters": [],
                 "matched": False,
+                # 继承旧元数据（API 成功后会被覆盖）
+                "local_count": len(chapters),
+                "comic_status": old_comic.get("comic_status", "") if old_comic else "",
+                "comic_types": old_comic.get("comic_types", []) if old_comic else [],
+                "comic_author": old_comic.get("comic_author", "") if old_comic else "",
+                "comic_popular": old_comic.get("comic_popular", "") if old_comic else "",
+                "comic_updated": old_comic.get("comic_updated", "") if old_comic else "",
+                "cover_url": old_comic.get("cover_url", "") if old_comic else "",
             }
             try:
                 result = self.api.search(name, 0)
-                items = result.get("list", [])
+                # _curl 已经剥离了 results 包装层，直接取 list
+                items = result.get("list", []) if isinstance(result, dict) else []
 
                 path_word = ""
                 uuid = ""
@@ -7163,12 +7890,15 @@ class App:
                                         comic_popular = str(int(popular))
                                 # 最后更新
                                 comic_updated = safe_str(co.get("datetime_updated", ""), "")[:10]
+                                # 封面 URL
+                                comic_cover = safe_str(co.get("cover", ""), "")
                             comic["comic_status"] = comic_status
                             comic["comic_types"] = comic_types
                             comic["comic_alias"] = comic_alias
                             comic["comic_author"] = comic_author
                             comic["comic_popular"] = comic_popular
                             comic["comic_updated"] = comic_updated
+                            comic["cover_url"] = comic_cover
 
                             # 兼容不同 API 端点返回结构：
                             # Web API 通常: {comic: {groups: {...}}}
@@ -7211,6 +7941,32 @@ class App:
                                     offset += 500
                                     if offset > 5000:  # 安全上限：5 轮还没完直接跳出
                                         break
+                            # ---- 补充数据源：chapters(path_word) 端点（不带分组） ----
+                            # 避免 detail.get("groups") 漏抓单行本/番外/重复分组
+                            # 用 uuid 去重（同一章节必唯一）
+                            try:
+                                ch_list = self.api.chapters(path_word)
+                                if isinstance(ch_list, dict):
+                                    existing_uuids = {c.get("uuid", "") for c in remote_chapters if c.get("uuid")}
+                                    # 1) 补足没有 _group_name 的条目（端点不分组的扁平列表）
+                                    for ch in ch_list.get("list", []) or []:
+                                        cu = ch.get("uuid", "")
+                                        if not cu or cu in existing_uuids:
+                                            continue
+                                        ch_copy = dict(ch)
+                                        ch_copy.setdefault("_group_name", ch.get("group_name", ""))
+                                        if not ch_copy["_group_name"]:
+                                            ch_copy["_group_name"] = "default"
+                                        remote_chapters.append(ch_copy)
+                                        existing_uuids.add(cu)
+                                    # 2) 当 groups 遍历没拿到任何章节时，兜底用端点 list
+                                    if not remote_chapters:
+                                        for ch in ch_list.get("list", []) or []:
+                                            ch_copy = dict(ch)
+                                            ch_copy.setdefault("_group_name", "default")
+                                            remote_chapters.append(ch_copy)
+                            except Exception:
+                                pass
                             # 兜底：detail 完全失败时只用默认分组
                             if not remote_chapters:
                                 ch_list = self.api.chapters(path_word)
@@ -7306,7 +8062,7 @@ class App:
 
                         # 记录统计信息
                         comic["missing_chapters"] = missing_chs
-                        comic["incomplete_chapters"] = incomplete_chapters
+                        comic["incomplete_chapters"] = incomplete_chs
                         comic["duplicate_chapters"] = duplicate_chs
                         comic["verified_count"] = verified_count
                         comic["local_count"] = len(chapters)
@@ -7377,15 +8133,98 @@ class App:
             except Exception as e:
                 comic["error"] = str(e)
 
-            self.local_comics.append(comic)
-            # 增量插入到树中（实时显示扫描进度）
-            self.root.after(0, lambda c=comic, i=idx, t=total: (
-                self._local_rebuild_tree(c),
-                self.lbl_local_count.config(text=f"扫描中... {i+1}/{t}")))
+            # 增量模式：更新已有条目 或 追加新条目
+            scanned_names.add(name)
+            if name in existing_map:
+                # 已有 → 原地更新 comic dict
+                idx = existing_map[name]
+                self.local_comics[idx] = comic
+                updated_indices.append(idx)
+                # 实时更新树行（重新查找 iid 以防树被重建过）
+                def _update_existing_row(c, target_name):
+                    # 每次都从当前树中查找最新 iid（防止 stale reference）
+                    current_iid = None
+                    for ch_iid in self.tree_local.get_children():
+                        vals = self.tree_local.item(ch_iid, "values")
+                        if vals and len(vals) > 0 and vals[0] == target_name:
+                            current_iid = ch_iid
+                            break
+                    if current_iid:
+                        self._local_update_tree_row(c, current_iid)
+                        # 强制立即刷新 UI（避免 tkinter 延迟阻塞导致全部完成后才更新）
+                        try:
+                            self.tree_local.update_idletasks()
+                        except Exception:
+                            pass
+                    # 标记网格需刷新（不在此处重建，避免每行都全量重建）
+                    self._grid_dirty = True
+                self.root.after(0, lambda c=comic, n=name, i=idx, t=total: (
+                    _update_existing_row(c, n),
+                    self.lbl_local_count.config(text=f"检查中... {i+1}/{t}")))
+            else:
+                # 新漫画 → 追加到 local_comics + 插入新行到树
+                self.local_comics.append(comic)
+                def _insert_new_row(c):
+                    # 构建显示值（复用 _local_update_tree_row 的逻辑但用 insert）
+                    c.setdefault("local_count", len(c.get("local_chapters", {})))
+                    c.setdefault("comic_status", "")
+                    c.setdefault("comic_types", [])
+                    c.setdefault("comic_author", "")
+                    c.setdefault("comic_popular", "")
+                    c.setdefault("comic_updated", "")
+                    remote_n = len(c["remote_chapters"]) if c.get("matched") else "?"
 
-        # done — 最终刷新一次以确保数据一致
+                    # 简化版缺失计算（完整计算在最终刷新时做）
+                    lc = c.get("local_count", 0)
+                    if not c["matched"]:
+                        missing_str = f"共 {lc} 章 (点击扫描检查更新)"
+                    elif isinstance(remote_n, int) and remote_n != lc:
+                        missing_str = f"⚠ 远程{remote_n} - 本地{lc}"
+                    else:
+                        missing_str = "已是最新"
+
+                    iid = self.tree_local.insert("", "end", values=(
+                        c["name"],
+                        c.get("comic_author") or "-",
+                        lc, remote_n,
+                        c.get("comic_status") or "",
+                        c.get("comic_popular") or "-",
+                        ", ".join(c.get("comic_types", [])[:2]) or "-",
+                        c.get("comic_updated") or "-",
+                        missing_str))
+                    # 设置标签颜色
+                    if not c["matched"]:
+                        self.tree_local.item(iid, tags=("no_match",))
+                    # 强制刷新新行
+                    try:
+                        self.tree_local.update_idletasks()
+                    except Exception:
+                        pass
+                    # 标记网格需刷新
+                    self._grid_dirty = True
+
+                self.root.after(0, lambda c=comic, t=total: (
+                    _insert_new_row(c),
+                    self.lbl_local_count.config(text=f"检查中... {len(self.local_comics)}/{t}")))
+
+        # done — 移除已被删除的漫画 + 最终刷新
         self._local_scanning = False
-        # 全量重建以同步最终状态（处理可能的并发变更）+ 填充分类下拉
+        # 移除本次扫描中未出现的条目（文件夹被删除了）
+        removed = [n for n in existing_map if n not in scanned_names]
+        if removed:
+            # 从 local_comics 中移除
+            self.local_comics = [c for c in self.local_comics if c["name"] not in set(removed)]
+            # 从树中移除对应行
+            for n in removed:
+                iid = tree_iids.get(n)
+                if iid:
+                    try:
+                        self.tree_local.delete(iid)
+                    except Exception:
+                        pass
+        total = len(self.local_comics)
+        # ===== 全部扫描完成：保存 JSON 缓存（重启直接加载）=====
+        self._save_local_cache()
         self.root.after(0, lambda: self._local_apply_filter())
         # 计数：使用与显示一致的新匹配逻辑（不再用旧的 missing_chapters 缓存）
         def _count_needs_update():
@@ -7406,6 +8245,210 @@ class App:
         self.root.after(0, lambda h=has_missing, t=total: (
             self._status(f"扫描完成: {t} 部漫画, {h} 部可更新"),
             self.lbl_local_count.config(text=f"共 {t} 部, {h} 部需更新")))
+
+    def _local_compute_incomplete(self, c, local_chapters_dict, remote_chapters):
+        """检测本地已下载但页数不足的章节（缺页）。
+
+        基于 remote_chapters 的 size 字段（每章应有图片数）对比本地实际图片数。
+        打开在线详情 / 全部扫描后 remote_chapters 都含 size 数据，无需依赖 manifest。
+
+        返回: [{name, local, remote}, ...] (local=实际页数, remote=应有页数)
+        """
+        if not remote_chapters:
+            return []
+        # 构建 远程章节名 -> size 映射（含分组后缀名，如 "第01话(单行本)"）
+        remote_size_map = {}
+        for rc in remote_chapters:
+            if not isinstance(rc, dict):
+                continue
+            rn = rc.get("name", "")
+            sz = rc.get("size", 0)
+            if rn:
+                remote_size_map[rn] = sz
+                grp = rc.get("_group_name", rc.get("_group", ""))
+                if grp:
+                    remote_size_map[f"{rn}({grp})"] = sz
+        incomplete = []
+        for local_name, local_imgs in local_chapters_dict.items():
+            exp = remote_size_map.get(local_name)
+            if isinstance(exp, int) and exp > 0 and isinstance(local_imgs, int) and local_imgs < exp:
+                incomplete.append({
+                    "name": local_name,
+                    "local": local_imgs,
+                    "remote": exp,
+                })
+        return incomplete
+
+    def _local_update_tree_row(self, comic, iid):
+        """原地更新树行（不删除/插入，用于扫描时增量刷新）。
+        复用 _local_rebuild_tree 的显示逻辑，但只操作单行。"""
+        if not iid:
+            return
+        tree = self.tree_local
+        # 标签配置
+        tree.tag_configure("has_update", foreground="#d32f2f")
+        tree.tag_configure("no_match", foreground="#999")
+        tree.tag_configure("incomplete", foreground="#e67e22")
+
+        c = comic
+        # 远程数：优先用真实远程章节列表，否则用缓存（显示扫描过的总数）
+        if c.get("matched") and c.get("remote_chapters"):
+            remote_n = len(c["remote_chapters"])
+        elif c.get("matched") and c.get("remote_n_cached"):
+            remote_n = c["remote_n_cached"]
+        else:
+            remote_n = "?"
+
+        # 构建本地名称池（同 _local_rebuild_tree）
+        comic_base_dir = os.path.join(self.download_dir, c["name"])
+        local_chapters_dict = c.get("local_chapters", {})
+        try:
+            if os.path.isdir(comic_base_dir):
+                for entry in os.scandir(comic_base_dir):
+                    if entry.is_dir() and entry.name not in local_chapters_dict:
+                        imgs = _count_images(entry.path)
+                        if imgs > 0:
+                            local_chapters_dict[entry.name] = imgs
+        except Exception:
+            pass
+
+        local_pool = {}
+        for n in local_chapters_dict.keys():
+            local_pool[n] = local_pool.get(n, 0) + 1
+
+        matched_remote = 0
+        missing_names = []
+        downloadable = []
+        duplicate_display = []
+
+        has_real_remote = bool(c.get("remote_chapters"))
+        if c.get("matched") and has_real_remote and isinstance(remote_n, int) and remote_n > 0:
+            for rc in c["remote_chapters"]:
+                if not isinstance(rc, dict):
+                    continue
+                rn = rc.get("name", "")
+                if not rn:
+                    continue
+                grp = rc.get("_group_name", rc.get("_group", ""))
+                if local_pool.get(rn, 0) > 0:
+                    local_pool[rn] -= 1
+                    matched_remote += 1
+                    continue
+                if grp:
+                    suffixed = f"{rn}({grp})"
+                    if local_pool.get(suffixed, 0) > 0:
+                        local_pool[suffixed] -= 1
+                        matched_remote += 1
+                        continue
+                has_original_folder = rn in local_chapters_dict
+                has_suffixed_folder = grp and (f"{rn}({grp})" in local_chapters_dict)
+                if has_suffixed_folder:
+                    duplicate_display.append(f"{rn}({grp})")
+                elif has_original_folder:
+                    downloadable.append(f"{rn}({grp})" if grp else rn)
+                else:
+                    # 本地完全没有此章节的任何版本 → 真正的缺失（无论 grp 是否存在）
+                    missing_names.append(rn)
+
+        if c.get("matched") and has_real_remote and isinstance(remote_n, int) and remote_n > 0:
+            local_n = matched_remote
+        else:
+            local_n = c.get("local_count", len(c.get("local_chapters", {})))
+        c["local_n"] = local_n
+        c["_missing_names"] = missing_names
+        c["_downloadable"] = downloadable
+        c["_duplicate_display"] = duplicate_display
+
+        # 缺页检测（本地有章节但页数不足）：基于 remote_chapters 的 size 对比本地图片数
+        incomplete_list = self._local_compute_incomplete(c, local_chapters_dict, c.get("remote_chapters", []))
+        c["_incomplete"] = incomplete_list
+
+        # 组装显示文字（缺失章节 + 缺页 合并展示）
+        parts = []
+        if missing_names:
+            more = f" ...等共{len(missing_names)}项" if len(missing_names) > 3 else ""
+            parts.append("[缺失] " + ", ".join(missing_names[:3]) + more)
+        if incomplete_list:
+            inc_items = [f"{inc['name']}({inc['local']}/{inc['remote']})" for inc in incomplete_list[:3]]
+            more = f" ...等共{len(incomplete_list)}项" if len(incomplete_list) > 3 else ""
+            parts.append("[缺页] " + ", ".join(inc_items) + more)
+        if parts:
+            missing_str = "; ".join(parts)
+        elif downloadable:
+            more = f" ...等共{len(downloadable)}项" if len(downloadable) > 3 else ""
+            missing_str = "[需下载] " + ", ".join(downloadable[:3]) + more
+        elif duplicate_display:
+            more = f" ...等共{len(duplicate_display)}项" if len(duplicate_display) > 3 else ""
+            missing_str = "[重复] " + ", ".join(duplicate_display[:3]) + more
+        elif not c["matched"]:
+            lc = c.get("local_count", len(c.get("local_chapters", {})))
+            missing_str = f"共 {lc} 章 (点击扫描检查更新)"
+        elif isinstance(remote_n, int) and remote_n != local_n:
+            if remote_n > local_n:
+                missing_str = f"⚠ 远程{remote_n} - 本地{local_n} = {remote_n-local_n}项差异"
+            else:
+                missing_str = f"⚠ 本地{local_n} > 远程{remote_n} ({local_n-remote_n}项本地独有)"
+        else:
+            missing_str = "已是最新"
+
+        # 元数据：优先使用 comic 对象（API 最新数据），回退到 manifest（上次扫描缓存）
+        comic_status_display = c.get("comic_status", "")
+        comic_types_display = c.get("comic_types", []) or []
+        comic_author_display = c.get("comic_author", "")
+        comic_popular_display = c.get("comic_popular", "")
+        comic_updated_display = c.get("comic_updated", "")
+
+        # comic 对象没有时才从 manifest 回退
+        if not comic_status_display or not comic_types_display or not comic_author_display or not comic_popular_display:
+            try:
+                man = _load_dm_manifest(self.download_dir, c["name"])
+                if not comic_status_display:
+                    comic_status_display = man.get("comic_status", "")
+                if not comic_types_display:
+                    comic_types_display = man.get("comic_types", []) or []
+                if not comic_author_display:
+                    comic_author_display = man.get("comic_author", "")
+                if not comic_popular_display:
+                    comic_popular_display = man.get("comic_popular", "")
+                if not comic_updated_display:
+                    comic_updated_display = man.get("comic_updated", "")
+            except Exception:
+                pass
+        if not comic_updated_display:
+            comic_updated_display = c.get("comic_updated", "")
+        types_str = ", ".join(comic_types_display[:2]) if comic_types_display else ""
+
+        # 原地更新行值
+        try:
+            tree.set(iid, values=(
+                c["name"],
+                comic_author_display or "-",
+                local_n, remote_n,
+                comic_status_display if comic_status_display and comic_status_display != "-" else "",
+                comic_popular_display or "-",
+                types_str or "-",
+                comic_updated_display or "-",
+                missing_str))
+            # 强制刷新 UI（确保立即可见）
+            try:
+                tree.update_idletasks()
+            except Exception:
+                pass
+            # 更新标签颜色
+            if missing_names:
+                tree.item(iid, tags=("has_update",))
+            elif incomplete_list:
+                tree.item(iid, tags=("incomplete",))
+            elif downloadable:
+                tree.item(iid, tags=("incomplete",))
+            elif duplicate_display:
+                tree.item(iid, tags=("incomplete",))
+            elif not c["matched"]:
+                tree.item(iid, tags=("no_match",))
+            else:
+                tree.item(iid, tags=())
+        except Exception:
+            pass  # 行可能已被删除
 
     def _local_rebuild_tree(self, new_comic=None):
         """重建/添加本地库存树
@@ -7428,7 +8471,13 @@ class App:
         for c in comics_to_show:
             # ⚠️ 注意：不再使用缓存的 missing_chapters/incomplete_chapters/duplicate_chapters
             # 构建显示文字！统一匹配算法（下方）的结果是唯一权威数据源
-            remote_n = len(c["remote_chapters"]) if c["matched"] else "?"
+            # 远程数：优先用真实远程章节列表，否则用缓存（来自 JSON 缓存加载）
+            if c.get("matched") and c.get("remote_chapters"):
+                remote_n = len(c["remote_chapters"])
+            elif c.get("matched") and c.get("remote_n_cached"):
+                remote_n = c["remote_n_cached"]
+            else:
+                remote_n = "?"
 
             # ===== 统一匹配算法：保证 local_n + missing + downloadable = remote_n =====
             # 不再独立计算 local_n，而是从匹配结果推导，避免矛盾
@@ -7452,13 +8501,14 @@ class App:
             for n in local_chapters_dict.keys():
                 local_pool[n] = local_pool.get(n, 0) + 1
 
-            # 3. 统一匹配每个远程条目
+            # 3. 统一匹配每个远程条目（仅当真实存在 remote_chapters 数据时才做匹配）
             matched_remote = 0      # 成功匹配到本地的远程条目数 (= 最终显示的 local_n)
             missing_names = []       # 真正缺失（无分组信息或无法下载）
             downloadable = []        # 可下载的同名章节（跨分组重复，有分组信息）
             duplicate_display = []   # 已有同名文件夹的跨分组条目
 
-            if c.get("matched") and isinstance(remote_n, int) and remote_n > 0:
+            has_real_remote = bool(c.get("remote_chapters"))
+            if c.get("matched") and has_real_remote and isinstance(remote_n, int) and remote_n > 0:
                 for rc in c["remote_chapters"]:
                     if not isinstance(rc, dict):
                         continue
@@ -7499,18 +8549,32 @@ class App:
                         # 无分组信息 → 真正缺失
                         missing_names.append(rn)
 
-            # 4. 最终 local_n = 匹配成功的远程条目数（保证一致性）
-            local_n = matched_remote
+            # 4. 最终 local_n：有真实远程数据时用匹配数，否则用本地实际章节数
+            if c.get("matched") and has_real_remote and isinstance(remote_n, int) and remote_n > 0:
+                local_n = matched_remote
+            else:
+                local_n = c.get("local_count", len(c.get("local_chapters", {})))
             # 缓存到 comic dict（供「需更新」计数使用）
             c["local_n"] = local_n
             c["_missing_names"] = missing_names
             c["_downloadable"] = downloadable
             c["_duplicate_display"] = duplicate_display
 
-            # 5. 组装显示文字（始终使用实时匹配结果，不用缓存数据）
+            # 缺页检测（本地有章节但页数不足）：基于 remote_chapters 的 size 对比本地图片数
+            incomplete_list = self._local_compute_incomplete(c, local_chapters_dict, c.get("remote_chapters", []))
+            c["_incomplete"] = incomplete_list
+
+            # 5. 组装显示文字（缺失章节 + 缺页 合并展示，始终使用实时匹配结果）
+            parts = []
             if missing_names:
                 more = f" ...等共{len(missing_names)}项" if len(missing_names) > 3 else ""
-                missing_str = "[缺失] " + ", ".join(missing_names[:3]) + more
+                parts.append("[缺失] " + ", ".join(missing_names[:3]) + more)
+            if incomplete_list:
+                inc_items = [f"{inc['name']}({inc['local']}/{inc['remote']})" for inc in incomplete_list[:3]]
+                more = f" ...等共{len(incomplete_list)}项" if len(incomplete_list) > 3 else ""
+                parts.append("[缺页] " + ", ".join(inc_items) + more)
+            if parts:
+                missing_str = "; ".join(parts)
             elif downloadable:
                 more = f" ...等共{len(downloadable)}项" if len(downloadable) > 3 else ""
                 missing_str = "[需下载] " + ", ".join(downloadable[:3]) + more
@@ -7518,7 +8582,9 @@ class App:
                 more = f" ...等共{len(duplicate_display)}项" if len(duplicate_display) > 3 else ""
                 missing_str = "[重复] " + ", ".join(duplicate_display[:3]) + more
             elif not c["matched"]:
-                missing_str = "⚠ 未匹配到在线漫画"
+                # 快速加载模式：显示本地章节数，提示用户点扫描检查更新
+                lc = c.get("local_count", len(c.get("local_chapters", {})))
+                missing_str = f"共 {lc} 章 (点击扫描检查更新)"
             elif isinstance(remote_n, int) and remote_n != local_n:
                 if remote_n > local_n:
                     missing_str = f"⚠ 远程{remote_n} - 本地{local_n} = {remote_n-local_n}项差异"
@@ -7527,31 +8593,29 @@ class App:
             else:
                 missing_str = "已是最新"
 
-            # ===== 从 manifest 读取漫画完整元数据 =====
+            # ===== 元数据：优先 comic 对象（API 最新），回退 manifest（缓存）=====
             comic_status_display = c.get("comic_status", "")
-            comic_types_display = []
-            comic_author_display = ""
-            comic_popular_display = ""
-            comic_updated_display = ""
-            if not comic_status_display or not comic_types_display:
+            comic_types_display = c.get("comic_types", []) or []
+            comic_author_display = c.get("comic_author", "")
+            comic_popular_display = c.get("comic_popular", "")
+            comic_updated_display = c.get("comic_updated", "")
+
+            # comic 对象没有时才从 manifest 回退
+            if not comic_status_display or not comic_types_display or not comic_author_display or not comic_popular_display:
                 try:
                     man = _load_dm_manifest(self.download_dir, c["name"])
                     if not comic_status_display:
                         comic_status_display = man.get("comic_status", "")
                     if not comic_types_display:
-                        comic_types_display = man.get("comic_types", [])
-                    comic_author_display = man.get("comic_author", "")
-                    comic_popular_display = man.get("comic_popular", "")
-                    comic_updated_display = man.get("comic_updated", "")
+                        comic_types_display = man.get("comic_types", []) or []
+                    if not comic_author_display:
+                        comic_author_display = man.get("comic_author", "")
+                    if not comic_popular_display:
+                        comic_popular_display = man.get("comic_popular", "")
+                    if not comic_updated_display:
+                        comic_updated_display = man.get("comic_updated", "")
                 except Exception:
                     pass
-            # 也从 comic 对象中取（扫描时直接设置的）
-            if not comic_author_display:
-                comic_author_display = c.get("comic_author", "")
-            if not comic_popular_display:
-                comic_popular_display = c.get("comic_popular", "")
-            if not comic_updated_display:
-                comic_updated_display = c.get("comic_updated", "")
             types_str = ", ".join(comic_types_display[:2]) if comic_types_display else ""
 
             # ===== 筛选逻辑 =====
@@ -7591,6 +8655,8 @@ class App:
                 # 标签颜色
                 if missing_names:  # 真正缺失 → 红
                     tree.item(iid, tags=("has_update",))
+                elif incomplete_list:  # 缺页（本地有但页数不足）→ 橙
+                    tree.item(iid, tags=("incomplete",))
                 elif downloadable:  # 可下载的同名章节 → 橙
                     tree.item(iid, tags=("incomplete",))
                 elif duplicate_display:  # 重复(非缺失) → 橙
@@ -7743,7 +8809,11 @@ class App:
                     break
                 c = self.local_comics[idx]
                 # 检查是否需要补充（状态或题材为空/缺失）
-                vals = tree.item(iid, "values") if iid else ()
+                # 加 try/except 防护：tree 可能在并发重建时 iid 已失效
+                try:
+                    vals = tree.item(iid, "values") if iid else ()
+                except tk.TclError:
+                    continue  # 该行已被删除（tree 被并发修改），跳过
                 need_enrich = False
                 if len(vals) > COL_STATUS:
                     if not vals[COL_STATUS] or vals[COL_STATUS] == "-" or not vals[COL_TYPES] or vals[COL_TYPES] == "-":
@@ -7838,6 +8908,9 @@ class App:
                 self.local_category_var.set("全部")
         # 重建树（筛选逻辑在 _local_rebuild_tree 内部）
         self._local_rebuild_tree()
+        # 网格视图也要同步刷新
+        if getattr(self, 'local_view_var', None) and self.local_view_var.get() == "网格":
+            self._local_rebuild_grid()
 
     def _local_on_double_click(self, event):
         sel = self.tree_local.selection()
@@ -7846,24 +8919,861 @@ class App:
         idx = self.tree_local.index(sel[0])
         if idx >= len(self.local_comics):
             return
+        self._local_open_detail(self.local_comics[idx])
+
+    def _local_on_single_click(self, event):
+        """单击 tree_local：检测是否点了「缺失/新章节」列 → 触发单本漫画远程扫描/下载缺失"""
+        tree = event.widget
+        row = tree.identify_row(event.y)
+        if not row:
+            return
+        col = tree.identify_column(event.x)
+        # "缺失/新章节" 是第 9 列 (#9)
+        if col != "#9":
+            return
+        idx = tree.index(row)
+        if idx >= len(self.local_comics):
+            return
         c = self.local_comics[idx]
+
+        # Case 1: 未匹配或无远程数据 → 触发单本扫描（原有逻辑）
+        if not c.get("matched") or not len(c.get("remote_chapters", [])) > 0:
+            self._local_scan_single(c, row)
+            return
+
+        # Case 2: 已匹配且有远程数据 → 检查是否有实际缺失/缺页可下载
+        # 重新计算实时缺失状态（基于当前 remote_chapters + 本地文件）
+        missing = c.get("_missing_names", [])
+        incomplete = c.get("_incomplete", [])
+        downloadable = c.get("_downloadable", [])
+
+        has_actionable = bool(missing or incomplete or downloadable)
+        if has_actionable:
+            # 有可操作的缺失项 → 直接添加到下载队列
+            self._local_download_missing(c, row)
+        else:
+            # 无缓存缺失但显示有差异（如 "远程68-本地11=57项差异"）
+            # 或 remote_chapters 可能是旧数据 → 触发重新查询网络
+            remote_n = len(c.get("remote_chapters", []))
+            local_n = c.get("local_n", len(c.get("local_chapters", {})))
+            if isinstance(remote_n, int) and isinstance(local_n, int) and remote_n > local_n:
+                # 有数量差异但无具体缺失列表 → 重新拉取最新章节
+                self._local_refresh_and_download(c, row)
+            else:
+                # 真正的最新状态
+                messagebox.showinfo("提示", f"「{c['name']}」已是最新")
+
+    def _local_scan_single(self, c, iid):
+        """后台线程：对单本漫画执行搜索+详情+章节比对，更新显示"""
+        name = c["name"]
+        existing_pw = c.get("path_word", "")
+
+        def _update_status(msg):
+            try:
+                self.root.after(0, lambda m=msg: self._status(m))
+            except Exception:
+                pass
+
+        def _update_row():
+            """在主线程更新该行显示"""
+            try:
+                self._local_update_tree_row(c, iid)
+                self._local_apply_filter()
+                # 标记网格需刷新
+                self._grid_dirty = True
+            except Exception:
+                pass
+
+        import threading
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+        def _worker():
+            _update_status(f"正在检查「{name}」的远程更新...")
+
+            # Step 1: 如果已有 path_word，直接拉详情和章节
+            pw = existing_pw
+            if not pw:
+                # 需要先搜索
+                try:
+                    result = self.api.search(name, 0)
+                    # _curl 已剥离 results 包装层，直接取 list
+                    comics = result.get("list", []) if isinstance(result, dict) else []
+                    # 精确匹配
+                    best = None
+                    for mc in comics:
+                        mn = mc.get("name", "")
+                        if mn == name or mn == name.replace(" ", ""):
+                            best = mc
+                            break
+                    if not best and comics:
+                        best = comics[0]
+                    if best:
+                        pw = best.get("path_word", "")
+                        c["path_word"] = pw
+                        c["uuid"] = best.get("uuid", "")
+                        c["cover_url"] = best.get("cover_url", "")
+                        # 同步作者等元数据
+                        if best.get("author"):
+                            c["comic_author"] = best["author"]
+                        if best.get("popular"):
+                            c["comic_popular"] = str(best["popular"])
+                        if best.get("status"):
+                            c["comic_status"] = best["status"]
+                        if best.get("types"):
+                            c["comic_types"] = best["types"]
+                except Exception as e:
+                    _update_status(f"搜索「{name}」失败: {e}")
+                    _update_row()
+                    return
+
+            if not pw:
+                _update_status(f"未找到「{name}」的在线匹配")
+                _update_row()
+                return
+
+            c["matched"] = True
+
+            # Step 2: 拉取远程章节列表
+            try:
+                ch_list = self.api.chapters(pw)
+                remote_chapters = []
+                if isinstance(ch_list, dict):
+                    groups = ch_list.get("results", {}).get("groups", {}) or ch_list.get("groups", {})
+                    if groups:
+                        # 分组漫画：遍历所有分组
+                        seen_total = ch_list.get("results", {}).get("total") or ch_list.get("total")
+                        for gp_name, gp_data in groups.items():
+                            off = 0
+                            while True:
+                                try:
+                                    ch_result = self.api.chapters(pw, gp_name, off=off)
+                                    if isinstance(ch_result, dict):
+                                        chs = ch_result.get("results", {}).get("list", []) or ch_result.get("list", [])
+                                    else:
+                                        chs = []
+                                    if not chs:
+                                        break
+                                    for ch in chs:
+                                        ch["_group_name"] = gp_name
+                                    remote_chapters.extend(chs)
+                                    off += len(chs)
+                                    if seen_total is not None and len(remote_chapters) >= seen_total:
+                                        break
+                                    import time as _t; _t.sleep(0.3)
+                                except Exception:
+                                    break
+                    else:
+                        remote_chapters = ch_list.get("results", {}).get("list", []) or ch_list.get("list", []) or []
+                elif isinstance(ch_list, list):
+                    remote_chapters = ch_list
+
+                c["remote_chapters"] = remote_chapters
+
+                # Step 3: 计算比对结果
+                local_chs = c.get("local_chapters", {})
+                local_names = set(local_chs.keys())
+                # 也读 manifest 补充
+                try:
+                    man = _load_dm_manifest(self.download_dir, name)
+                    if isinstance(man, dict) and man.get("chapters"):
+                        local_names |= set(man["chapters"].keys())
+                except Exception:
+                    pass
+
+                remote_names = []
+                for rc in remote_chapters:
+                    rn = rc.get("name", "") if isinstance(rc, dict) else str(rc)
+                    remote_names.append(rn)
+
+                # 简单比对：远程有但本地没有的 = 缺失
+                missing = [rn for rn in remote_names if rn not in local_names]
+                c["_missing_names"] = missing
+                c["local_n"] = len(local_names)
+
+                _update_status(f"「{name}」检查完成: 本地{len(local_names)}章, 远程{len(remote_chapters)}章, 缺失{len(missing)}章")
+
+            except Exception as e:
+                _update_status(f"获取「{name}」远程章节失败: {e}")
+
+            _update_row()
+            # 单本扫描完成：增量保存 JSON 缓存
+            self._save_local_cache()
+
+    def _local_download_missing(self, c, iid):
+        """将已计算的缺失/缺页章节添加到下载队列（无需重新查询 API）"""
+        import re as _re
+        name = c["name"]
+        pw = c.get("path_word", "")
+        missing = c.get("_missing_names", [])
+        incomplete = c.get("_incomplete", [])
+        downloadable = c.get("_downloadable", [])
+
+        count = 0
+        # 缺失章节（远程有、本地完全无）
+        for ch_name in missing:
+            # 从 remote_chapters 找到完整 chapter dict
+            ch_dict = None
+            for rc in c.get("remote_chapters", []):
+                if isinstance(rc, dict) and rc.get("name", "") == ch_name:
+                    ch_dict = rc
+                    break
+            if ch_dict:
+                self.add_dl(name, pw, ch_dict)
+                count += 1
+
+        # 缺页章节（本地有但页数不足）→ 强制重新下载覆盖
+        for inc in incomplete:
+            ch_dict = None
+            inc_name = inc.get("name", "") if isinstance(inc, dict) else ""
+            for rc in c.get("remote_chapters", []):
+                if isinstance(rc, dict) and rc.get("name", "") == inc_name:
+                    ch_dict = rc
+                    break
+            if ch_dict:
+                # 【补丁25】透传 _local_folder 提示（base-name 回退时指向实际本地文件夹）
+                _extra = {}
+                if isinstance(inc, dict) and inc.get("_local_folder"):
+                    _extra["_local_folder"] = inc["_local_folder"]
+                self.add_dl(name, pw, ch_dict, force=True, **_extra)
+                count += 1
+
+        # 可下载的跨分组同名章节（dl_name 可能带 (group) 后缀）
+        for dl_name in downloadable:
+            # 去掉 (group) 后缀得到原始章名
+            bare_name = _re.sub(r"\(.*\)$", "", dl_name).strip()
+            ch_dict = None
+            for rc in c.get("remote_chapters", []):
+                if not isinstance(rc, dict):
+                    continue
+                rc_name = rc.get("name", "")
+                # 优先匹配完全相等，否则按 bare name 匹配（处理 (group) 后缀情况）
+                if rc_name == dl_name or rc_name == bare_name:
+                    ch_dict = rc
+                    break
+            if ch_dict:
+                self.add_dl(name, pw, ch_dict)
+                count += 1
+
+        if count > 0:
+            self.nb.select(self.dl_page_frame)
+            self._status(f"已添加 {count} 个缺失/缺页章到下载队列「{name}」")
+        else:
+            messagebox.showinfo("提示", f"「{name}」没有需要下载的缺失章节")
+
+    def _local_refresh_and_download(self, c, iid):
+        """重新查询网络获取最新远程章节 → 计算缺失 → 添加到下载队列。
+        用于：显示"XX项差异"但无具体缺失列表的情况（remote_chapters 为空或过期）。"""
+        name = c["name"]
+        pw = c.get("path_word", "")
+
+        def _update_status(msg):
+            try:
+                self.root.after(0, lambda m=msg: self._status(m))
+            except Exception:
+                pass
+
+        def _update_row():
+            try:
+                self._local_update_tree_row(c, iid)
+                self._local_apply_filter()
+                self._grid_dirty = True
+            except Exception:
+                pass
+
+        import threading
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+        def _worker():
+            _update_status(f"正在查询「{name}」的最新远程章节...")
+            try:
+                api_obj = self.api
+                # Step 1: 如果没有 path_word，先搜索
+                if not pw:
+                    result = api_obj.search(name, 0)
+                    items = result.get("list", []) if isinstance(result, dict) else []
+                    if not items:
+                        self.root.after(0, lambda: messagebox.showinfo(
+                            "未找到", f"未找到「{name}」的在线匹配"))
+                        return
+                    best = None
+                    for item in items:
+                        if item.get("name", "") == name or item.get("name", "") == name.replace(" ", ""):
+                            best = item
+                            break
+                    if not best:
+                        best = items[0]
+                    pw = best.get("path_word", "")
+                    c["path_word"] = pw
+                    c["uuid"] = best.get("uuid", "")
+                    c["matched"] = bool(pw)
+
+                # Step 2: 拉取最新远程章节（与 _search_and_open_online 相同逻辑）
+                remote_chapters = []
+                ch_list = api_obj.chapters(pw)
+                if isinstance(ch_list, dict):
+                    groups = ch_list.get("groups", {})
+                    if groups:
+                        seen_total = ch_list.get("total")
+                        for gp_name, gp_data in groups.items():
+                            off = 0
+                            while True:
+                                try:
+                                    ch_result = api_obj.chapters(pw, gp_name, off=off)
+                                    if isinstance(ch_result, dict):
+                                        chs = ch_result.get("list", [])
+                                    else:
+                                        chs = []
+                                    if not chs:
+                                        break
+                                    for ch in chs:
+                                        ch["_group_name"] = gp_name
+                                    remote_chapters.extend(chs)
+                                    off += len(chs)
+                                    if seen_total is not None and len(remote_chapters) >= seen_total:
+                                        break
+                                    import time as _t; _t.sleep(0.3)
+                                except Exception:
+                                    break
+                    else:
+                        remote_chapters = ch_list.get("list", []) or []
+                elif isinstance(ch_list, list):
+                    remote_chapters = ch_list
+
+                # Step 3: 更新 comic 的 remote_chapters（关键！后续匹配/显示都用这个）
+                c["remote_chapters"] = remote_chapters
+
+                # Step 4: 重新扫描本地文件（确保最新）
+                comic_base_dir = os.path.join(self.download_dir, name)
+                local_chapters_dict = dict(c.get("local_chapters", {}))
+                try:
+                    if os.path.isdir(comic_base_dir):
+                        for entry in os.scandir(comic_base_dir):
+                            if entry.is_dir() and entry.name not in local_chapters_dict:
+                                imgs = _count_images(entry.path)
+                                if imgs > 0:
+                                    local_chapters_dict[entry.name] = imgs
+                                    c.setdefault("local_chapters", {})[entry.name] = imgs
+                except Exception:
+                    pass
+
+                # Step 5: 计算缺失和缺页
+                # 构建本地名称池
+                local_pool = {}
+                for n in local_chapters_dict.keys():
+                    local_pool[n] = local_pool.get(n, 0) + 1
+
+                matched_remote = 0
+                missing_names = []
+                downloadable = []
+
+                for rc in remote_chapters:
+                    if not isinstance(rc, dict):
+                        continue
+                    rn = rc.get("name", "")
+                    if not rn:
+                        continue
+                    grp = rc.get("_group_name", rc.get("_group", ""))
+                    if local_pool.get(rn, 0) > 0:
+                        local_pool[rn] -= 1
+                        matched_remote += 1
+                        continue
+                    if grp:
+                        suffixed = f"{rn}({grp})"
+                        if local_pool.get(suffixed, 0) > 0:
+                            local_pool[suffixed] -= 1
+                            matched_remote += 1
+                            continue
+                    # 2.5. 【补丁25】Base-name 回退：远程"第6話(默認認)"可能对应本地"第6话"
+                    _base_rn = rn.rsplit("(", 1)[0].strip()
+                    if (_base_rn and _base_rn != rn
+                            and local_pool.get(_base_rn, 0) > 0):
+                        local_pool[_base_rn] -= 1
+                        matched_remote += 1
+                        # 同时记录到 incomplete（让下载时走 force 覆盖到已有文件夹）
+                        # _local_compute_incomplete 后面会补充或这里先标记
+                        continue
+                    # 关键修复：本地完全没有此章节 → 真正的缺失（无论 grp 是否存在）
+                    # 之前的 `if grp: downloadable.append(...)` 把缺失误归为可下载
+                    has_original = rn in local_chapters_dict
+                    has_suffixed = grp and (f"{rn}({grp})" in local_chapters_dict)
+                    # 也检查 base name 是否在本地
+                    if not has_original and _base_rn and _base_rn != rn:
+                        has_original = _base_rn in local_chapters_dict
+                    if has_suffixed:
+                        downloadable.append(f"{rn}({grp})")
+                    elif has_original:
+                        downloadable.append(f"{rn}({grp})" if grp else rn)
+                    else:
+                        missing_names.append(rn)
+
+                # 缺页检测
+                incomplete_list = self._local_compute_incomplete(
+                    c, local_chapters_dict, remote_chapters)
+
+                # 写回 comic 对象
+                c["_missing_names"] = missing_names
+                c["_downloadable"] = downloadable
+                c["_incomplete"] = incomplete_list
+                c["local_n"] = matched_remote
+
+                # Step 6: 刷新行显示
+                _update_row()
+
+                # Step 7: 有缺失就自动添加到下载队列
+                total_missing = len(missing_names) + len(incomplete_list) + len(downloadable)
+                if total_missing > 0:
+                    # 延迟一点让 UI 先刷新
+                    def _do_add():
+                        self._local_download_missing(c, iid)
+                        self._save_local_cache()
+                    self.root.after(500, _do_add)
+                    _update_status(f"「{name}」: 远程{len(remote_chapters)}章, 本地{matched_remote}章, "
+                                  f"缺失{total_missing}章 — 已添加到下载队列")
+                else:
+                    self._save_local_cache()
+                    _update_status(f"「{name}」: 已是最新 ({len(remote_chapters)}章)")
+
+            except Exception as e:
+                _update_status(f"查询「{name}」远程更新失败: {e}")
+                # 确保即使失败也刷新行
+                _update_row()
+
+    def _local_refresh_comic_row(self, comic_name):
+        """【补丁24→27】按漫画名刷新本地库存单行显示（用于 DetailWindow 回调同步后更新 UI）。
+        找到对应 comic 对象 + 树中 iid → 调用 _local_update_tree_row 重建该行（含缺页/缺失重新计算）。"""
+        for c in self.local_comics:
+            if c.get("name") == comic_name:
+                # 在树中查找该漫画行的当前 iid（避免 stale reference）
+                tree = self.tree_local
+                target_iid = None
+                for iid in tree.get_children():
+                    vals = tree.item(iid, "values")
+                    if vals and len(vals) > 0 and vals[0] == comic_name:
+                        target_iid = iid
+                        break
+                if target_iid:
+                    self._local_update_tree_row(c, target_iid)
+                break
+
+    def _local_open_detail(self, c):
+        """打开本地漫画详情/章节页（列表与网格视图共用）"""
         comic_name = c["name"]
         local_chapters = c.get("local_chapters", {})
         path_word = c.get("path_word", "")
-        
+
         if not local_chapters:
             messagebox.showinfo("提示", f"「{comic_name}」没有已下载的章节")
             return
-        
-        # 直接打开本地章节详情页
+
+        # 匹配回调：在线搜索成功后同步信息到 local_comics 对应条目
+        def on_match(matched):
+            self._local_sync_matched(comic_name, matched)
+
+        # 【补丁24→27】章节状态同步回调：DetailWindow 检测完每章状态后，
+        # 把已下载/缺页/未下载信息 + remote_chapters 回写 local_comics + 刷新主界面行显示
+        def on_status_sync(status_data):
+            target_name = status_data.get("comic_name", "")
+            ch_status = status_data.get("chapter_status", {})
+            # 找到对应漫画条目
+            for comic in self.local_comics:
+                if comic.get("name") == target_name:
+                    # 【关键修复】同步 remote_chapters（含 size 字段）到主界面数据源
+                    # DetailWindow 从 API 拉取了完整远程章节列表，主界面可能没有或过时
+                    dw_remote = status_data.get("remote_chapters")
+                    if isinstance(dw_remote, list) and len(dw_remote) > 0:
+                        comic["remote_chapters"] = dw_remote
+
+                    # 用 DetailWindow 检测到的每章图片数更新 local_chapters
+                    old_chapters = comic.get("local_chapters", {})
+                    for ch_name, info in ch_status.items():
+                        new_count = info.get("local_count", 0)
+                        # 未下载章节(local_count=0)也写入，确保数据一致
+                        if new_count != old_chapters.get(ch_name, 0):
+                            old_chapters[ch_name] = new_count
+                    comic["local_chapters"] = old_chapters
+
+                    # 始终刷新 UI（不再依赖 updated 标志）
+                    self.root.after(300, lambda cn=target_name: self._local_refresh_comic_row(cn))
+                    break
+
+        # 直接打开本地章节详情页（传入 remote_chapters 让章节列表用统一数据源检测缺页）
         LocalDetailWindow(self.root, self.download_dir, comic_name,
                           local_chapters, self.api, path_word, self.add_dl,
                           reader_mode=self.reader_mode.get(),
                           reader_zoom=self.reader_zoom.get(),
-                          on_reader_change=self._on_reader_setting_changed)
+                          on_reader_change=self._on_reader_setting_changed,
+                          on_match_callback=on_match,
+                          remote_chapters=c.get("remote_chapters", []),
+                          on_status_sync=on_status_sync)
+
+    def _local_sync_matched(self, comic_name, matched):
+        """将在线匹配结果同步到 local_comics 中对应条目，并刷新显示"""
+        target_c = None
+        target_iid = None
+        for c in self.local_comics:
+            if c["name"] == comic_name:
+                target_c = c
+                # 同步在线信息
+                c["path_word"] = matched.get("path_word", "")
+                c["uuid"] = matched.get("uuid", "")
+                c["cover_url"] = matched.get("cover_url", "")
+                c["matched"] = bool(c["path_word"])
+                # 同步远程章节列表（如果提供了）
+                if "remote_chapters" in matched:
+                    c["remote_chapters"] = matched["remote_chapters"]
+                # 清除封面缓存（下次加载会用新 cover_url）
+                cache = getattr(self, '_cover_cache', {})
+                if comic_name in cache:
+                    del cache[comic_name]
+                break
+        # 找到对应 iid 并刷新该行
+        if target_c:
+            for iid in self.tree_local.get_children():
+                vals = self.tree_local.item(iid, "values")
+                if vals and vals[0] == comic_name:
+                    target_iid = iid
+                    break
+            if target_iid:
+                self._local_update_tree_row(target_c, target_iid)
+        # 刷新树和网格视图
+        self._local_apply_filter()
+        # 同步完成：增量保存 JSON 缓存（"打开在线详情"也算扫描）
+        self._save_local_cache()
+        self._status(f"已匹配在线漫画: {matched.get('name', comic_name)}")
+
+    # ===================== 网格封面墙 =====================
+    def _local_switch_view(self):
+        """在列表 / 网格视图之间切换"""
+        mode = getattr(self, 'local_view_var', None)
+        if not mode:
+            return
+        if mode.get() == "网格":
+            self.local_list_frame.grid_remove()
+            self.local_grid_frame.grid(row=0, column=0, sticky="nsew")
+            self._local_rebuild_grid()
+        else:
+            self.local_grid_frame.grid_remove()
+            self.local_list_frame.grid(row=0, column=0, sticky="nsew")
+
+    def _local_grid_on_configure(self, event):
+        """画布尺寸变化时重新排版卡片列数 + 更新滚动区域"""
+        self.local_grid_canvas.configure(scrollregion=self.local_grid_canvas.bbox("all"))
+        w = self.local_grid_canvas.winfo_width()
+        if w != self._grid_last_width and getattr(self, '_grid_cards', None):
+            self._grid_last_width = w
+            self._local_grid_relayout()
+
+    def _local_rebuild_grid(self):
+        """根据当前筛选重建网格封面墙"""
+        # 清空旧卡片
+        for w in list(self.local_grid_inner.winfo_children()):
+            w.destroy()
+        self._grid_card_map = {}
+        self._grid_cards = []
+        self._grid_last_width = 0
+        if not getattr(self, 'local_comics', None):
+            self.local_grid_canvas.configure(scrollregion=(0, 0, 0, 0))
+            return
+        for c in self.local_comics:
+            if self._local_comic_passes_filter(c):
+                self._grid_cards.append(c)
+        self._local_grid_relayout()
+
+    def _local_grid_relayout(self):
+        """按画布宽度计算列数，重新 grid 所有卡片"""
+        inner = self.local_grid_inner
+        for w in inner.winfo_children():
+            w.grid_forget()
+        cw = self.local_grid_canvas.winfo_width()
+        CARD_W = 132
+        GAP = 14
+        PAD = 14
+        if cw <= 1:
+            cw = 800  # 尚未绘制时的占位宽度
+        cols = max(1, int((cw - 2 * PAD + GAP) / (CARD_W + GAP)))
+        for i, c in enumerate(self._grid_cards):
+            row = i // cols
+            col = i % cols
+            card = self._grid_card_map.get(c["name"])
+            if card is None:
+                card = self._make_grid_card(c)
+                self._grid_card_map[c["name"]] = card
+            card.grid(row=row, column=col, padx=GAP // 2, pady=GAP // 2, sticky="nw")
+        inner.update_idletasks()
+        self.local_grid_canvas.configure(scrollregion=self.local_grid_canvas.bbox("all"))
+        if cw > 1:
+            self._grid_last_width = cw
+
+    def _local_comic_passes_filter(self, c):
+        """网格视图复用与列表相同的搜索/状态/分类筛选逻辑"""
+        show = True
+        search_text = getattr(self, 'local_search_var', None)
+        if search_text and show:
+            kw = search_text.get().strip().lower()
+            if kw and kw not in c["name"].lower():
+                show = False
+        status_filter = getattr(self, 'local_status_var', None)
+        if status_filter and show:
+            sf = status_filter.get()
+            if sf != "全部":
+                st = c.get("comic_status", "")
+                if not st:
+                    try:
+                        man = _load_dm_manifest(self.download_dir, c["name"])
+                        st = man.get("comic_status", "")
+                    except Exception:
+                        pass
+                if sf == "连载中" and st != "连载中":
+                    show = False
+                elif sf == "已完结" and st != "已完结":
+                    show = False
+        cat_filter = getattr(self, 'local_category_var', None)
+        if cat_filter and show:
+            cf = cat_filter.get()
+            if cf != "全部":
+                types = c.get("comic_types", [])
+                if not types:
+                    try:
+                        man = _load_dm_manifest(self.download_dir, c["name"])
+                        types = man.get("comic_types", [])
+                    except Exception:
+                        pass
+                if cf not in types:
+                    show = False
+        return show
+
+    def _make_grid_card(self, c):
+        """创建单个漫画封面卡片（封面缩略图 + 标题 + 状态角标）"""
+        comic_name = c["name"]
+        card = ttk.Frame(self.local_grid_inner, width=132, height=200,
+                         relief="raised", borderwidth=1)
+        card.grid_propagate(False)
+
+        cover = self._local_get_cover(comic_name, c)
+        if cover is not None:
+            lbl_img = tk.Label(card, image=cover, bg="#eeeeee")
+            lbl_img.image = cover  # 保持引用，防止被 GC
+        else:
+            lbl_img = tk.Label(card, text="无封面", bg="#dddddd",
+                               fg="#666", anchor="center")
+        lbl_img.place(x=6, y=6, width=120, height=158)
+
+        # 标题（最多两行）
+        disp = comic_name if len(comic_name) <= 13 else comic_name[:12] + "…"
+        lbl_title = tk.Label(card, text=disp, font=("", 9), anchor="nw",
+                             wraplength=120, justify="left")
+        lbl_title.place(x=6, y=166, width=120, height=28)
+
+        # 状态角标（需更新 → 红点提示）
+        need_update = bool(c.get("_missing_names") or c.get("_downloadable")
+                           or c.get("_duplicate_display"))
+        if c.get("comic_status") == "已完结":
+            badge = "已完结"
+            bcolor = "#2e7d32"
+        elif need_update:
+            badge = "可更新"
+            bcolor = "#d32f2f"
+        elif not c.get("matched"):
+            badge = "未匹配"
+            bcolor = "#999999"
+        else:
+            badge = "最新"
+            bcolor = "#1565c0"
+        lbl_badge = tk.Label(card, text=badge, font=("", 8), fg="white",
+                             bg=bcolor, anchor="center")
+        lbl_badge.place(x=6, y=6, width=42, height=16)
+
+        card.config(cursor="hand2")
+        card.bind("<Double-1>", lambda e, cc=c: self._local_open_detail(cc))
+        card.bind("<Button-3>", lambda e, cc=c: self._local_grid_rightclick(e, cc))
+        lbl_img.bind("<Double-1>", lambda e, cc=c: self._local_open_detail(cc))
+        lbl_img.bind("<Button-3>", lambda e, cc=c: self._local_grid_rightclick(e, cc))
+        lbl_title.bind("<Double-1>", lambda e, cc=c: self._local_open_detail(cc))
+        lbl_title.bind("<Button-3>", lambda e, cc=c: self._local_grid_rightclick(e, cc))
+        return card
+
+    def _local_grid_rightclick(self, event, c):
+        """网格卡片右键菜单"""
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="打开在线详情", command=lambda ci=c: self._local_open_detail(ci))
+        if c.get("matched"):
+            menu.add_separator()
+            menu.add_command(label="API 差异诊断", command=lambda ci=c: self._show_api_diff(ci))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _get_cover_dir(self):
+        """获取封面缓存目录（确保目录存在）"""
+        cd = getattr(self, 'cover_dir', None)
+        if cd:
+            return cd
+        # 默认: download_dir/_covers/
+        cd = os.path.join(self.download_dir, "_covers")
+        os.makedirs(cd, exist_ok=True)
+        return cd
+
+    def _local_get_cover(self, comic_name, comic=None):
+        """取漫画封面缩略图。优先级：封面缓存(线上) → 本地首章首图 → 占位图。带缓存。
+        comic: 可选，传入 comic dict 可获取 cover_url 用于自动下载提示"""
+        import os
+        cache = getattr(self, '_cover_cache', {})
+
+        # ---- 优先级1：从封面缓存目录加载已下载的线上封面 ----
+        cover_dir = self._get_cover_dir()
+        # 安全文件名（去除路径字符）
+        safe_name = "".join(c if c.isalnum() or c in ('_', '-') else '_' for c in comic_name)
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            cover_path = os.path.join(cover_dir, safe_name + ext)
+            if os.path.isfile(cover_path):
+                try:
+                    f_mtime = os.path.getmtime(cover_path)
+                    if comic_name in cache:
+                        cached_mtime, photo = cache[comic_name]
+                        if cached_mtime == f_mtime:
+                            return photo
+                    img = Image.open(cover_path).convert("RGB")
+                    img.thumbnail((120, 158), Image.LANCZOS)
+                    photo = ImageTk.PhotoImage(img)
+                    cache[comic_name] = (f_mtime, photo)
+                    return photo
+                except Exception:
+                    pass
+
+        # ---- 优先级2：本地章节图片（首章首图）----
+        comic_dir = os.path.join(self.download_dir, comic_name)
+        try:
+            mtime = os.path.getmtime(comic_dir)
+        except OSError:
+            mtime = 0
+        if comic_name in cache:
+            cached_mtime, photo = cache[comic_name]
+            if cached_mtime == mtime:
+                return photo
+
+        IMG_EXTS = (".webp", ".jpg", ".jpeg", ".png")
+        img_path = None
+        if os.path.isdir(comic_dir):
+            for root, _dirs, files in os.walk(comic_dir):
+                for fn in sorted(files):
+                    if fn.lower().endswith(IMG_EXTS):
+                        img_path = os.path.join(root, fn)
+                        break
+                if img_path:
+                    break
+
+        try:
+            if img_path:
+                img = Image.open(img_path).convert("RGB")
+                img.thumbnail((120, 158), Image.LANCZOS)
+            else:
+                img = self._local_make_placeholder(comic_name)
+            photo = ImageTk.PhotoImage(img)
+            cache[comic_name] = (mtime, photo)
+            return photo
+        except Exception:
+            photo = ImageTk.PhotoImage(self._local_make_placeholder(comic_name))
+            cache[comic_name] = (mtime, photo)
+            return photo
+
+    def _local_make_placeholder(self, comic_name):
+        """生成无封面时的占位图（浅灰底 + 标题文字）"""
+        img = Image.new("RGB", (120, 158), (225, 225, 230))
+        try:
+            from PIL import ImageDraw
+            d = ImageDraw.Draw(img)
+            txt = comic_name[:12]
+            d.text((8, 70), txt, fill=(110, 110, 110))
+        except Exception:
+            pass
+        return img
+
+    def _local_download_covers(self):
+        """为所有已匹配的漫画下载线上封面到封面缓存目录（后台线程）"""
+        comics = getattr(self, 'local_comics', None)
+        if not comics:
+            messagebox.showinfo("提示", "请先扫描本地漫画")
+            return
+
+        # 筛选有 cover_url 的已匹配漫画
+        to_download = []
+        for c in comics:
+            if not c.get("matched"):
+                continue
+            cover_url = c.get("cover_url", "")
+            if not cover_url:
+                continue
+            # 检查是否已有缓存
+            safe_name = "".join(ch if ch.isalnum() or ch in ('_', '-') else '_' for ch in c["name"])
+            cover_dir = self._get_cover_dir()
+            exists = any(
+                os.path.isfile(os.path.join(cover_dir, safe_name + ext))
+                for ext in (".jpg", ".jpeg", ".png", ".webp")
+            )
+            if not exists:
+                to_download.append((c["name"], cover_url))
+
+        total = len(to_download)
+        if total == 0:
+            # 检查是否全部已有或全部无 URL
+            matched_with_url = sum(1 for c in comics if c.get("matched") and c.get("cover_url"))
+            if matched_with_url == 0:
+                messagebox.showinfo("提示", "没有可下载的封面（未匹配到线上漫画）")
+            else:
+                messagebox.showinfo("提示", "所有封面已下载完成")
+            return
+
+        self._status(f"开始下载 {total} 个封面...")
+        self.lbl_local_count.config(text=f"下载封面中... 0/{total}")
+
+        def worker():
+            import time as _t
+            cover_dir = self._get_cover_dir()
+            os.makedirs(cover_dir, exist_ok=True)
+            success = 0
+            fail = 0
+            for idx, (comic_name, url) in enumerate(to_download):
+                try:
+                    r = requests.get(url, headers=BASE_HEADERS, timeout=20)
+                    r.raise_for_status()
+                    ct = r.headers.get("content-type", "")
+                    # 根据内容类型确定扩展名
+                    if "png" in ct:
+                        ext = ".png"
+                    elif "webp" in ct:
+                        ext = ".webp"
+                    else:
+                        ext = ".jpg"
+                    safe_name = "".join(
+                        ch if ch.isalnum() or ch in ('_', '-') else '_'
+                        for ch in comic_name
+                    )
+                    out_path = os.path.join(cover_dir, safe_name + ext)
+                    with open(out_path, "wb") as f:
+                        f.write(r.content)
+                    success += 1
+                except Exception as e:
+                    fail += 1
+
+                self.root.after(0, lambda i=idx, t=total: (
+                    self.lbl_local_count.config(text=f"下载封面中... {i+1}/{t}"),
+                    self._status(f"下载封面: {i+1}/{t}")
+                ))
+                _t.sleep(0.15)  # 限速
+
+            self.root.after(0, lambda s=success, f=fail, t=total: (
+                self._status(f"封面下载完成: 成功 {s}, 失败 {f}/{t}"),
+                self.lbl_local_count.config(text=f"封面下载完成: 成功{s} 失败{f}"),
+                # 清除封面缓存强制重新加载
+                setattr(self, '_cover_cache', {}),
+                # 刷新网格视图
+                self._local_apply_filter() if getattr(self, 'local_view_var', None) and self.local_view_var.get() == "网格" else None
+            ))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _local_on_rightclick(self, event):
-        """右键菜单：查看 API 差异"""
+        """右键菜单：打开在线详情 / 更新缺失章节 / API 差异诊断"""
         tree = event.widget
         row = tree.identify_row(event.y)
         if not row:
@@ -7873,9 +9783,41 @@ class App:
         if idx >= len(self.local_comics):
             return
         c = self.local_comics[idx]
-        if not c.get("matched"):
-            return
 
+        menu = tk.Menu(self.root, tearoff=0)
+
+        # 始终显示「打开在线详情」（未匹配时自动搜索）
+        menu.add_command(label="打开在线详情", command=lambda ci=c: self._local_open_detail(ci))
+
+        # 检查是否有可操作的缺失项
+        missing = c.get("_missing_names", [])
+        incomplete = c.get("_incomplete", [])
+        downloadable = c.get("_downloadable", [])
+        has_actionable = bool(missing or incomplete or downloadable)
+
+        # 检查是否有数量差异（可能需要重新查询网络）
+        remote_n = len(c.get("remote_chapters", []))
+        local_n = c.get("local_n", len(c.get("local_chapters", {})))
+        has_diff = (isinstance(remote_n, int) and isinstance(local_n, int) and remote_n > local_n)
+
+        if has_actionable or has_diff or c.get("matched"):
+            menu.add_separator()
+            if has_actionable:
+                menu.add_command(label=f"📥 下载缺失章节 ({len(missing)+len(incomplete)+len(downloadable)} 项)",
+                                  command=lambda ci=c, ri=row: self._local_download_missing(ci, ri))
+            if has_diff and not has_actionable:
+                menu.add_command(label="🔄 检查更新并下载",
+                                  command=lambda ci=c, ri=row: self._local_refresh_and_download(ci, ri))
+            if c.get("matched"):
+                menu.add_command(label="API 差异诊断", command=lambda ci=c: self._show_api_diff(ci))
+            if not c.get("matched"):
+                menu.add_command(label="🔍 扫描匹配在线漫画",
+                                  command=lambda ci=c, ri=row: self._local_scan_single(ci, ri))
+
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _show_api_diff(self, c):
+        """显示已匹配漫画的本地 vs 远程 API 差异"""
         # 重新比对 remote vs local+manifest
         local = c.get("local_chapters", {})
         try:
@@ -7940,58 +9882,115 @@ class App:
             return
         idx = self.tree_local.index(sel[0])
         comic = self.local_comics[idx]
-        missing = comic.get("missing_chapters", [])
-        incomplete = comic.get("incomplete_chapters", [])
+        missing = comic.get("_missing_names", [])
+        incomplete = comic.get("_incomplete", [])
+        downloadable = comic.get("_downloadable", [])
 
-        if not missing and not incomplete:
-            if not comic["matched"]:
-                messagebox.showinfo("提示", f"「{comic['name']}」未匹配到在线漫画，无法更新")
-            else:
-                messagebox.showinfo("提示", f"「{comic['name']}」已是最新")
+        # 有已计算的缺失项 → 直接下载
+        if missing or incomplete or downloadable:
+            self._local_download_missing(comic, sel[0])
             return
 
-        count = 0
-        for ch in missing:
-            self.add_dl(comic["name"], comic["path_word"], ch)
-            count += 1
-        for inc in incomplete:
-            self.add_dl(comic["name"], comic["path_word"], inc["chapter"])
-            count += 1
+        # 无缺失项但有数量差异 → 重新查询网络
+        remote_n = len(comic.get("remote_chapters", []))
+        local_n = comic.get("local_n", len(comic.get("local_chapters", {})))
+        if isinstance(remote_n, int) and isinstance(local_n, int) and remote_n > local_n:
+            self._local_refresh_and_download(comic, sel[0])
+            return
 
-        self.nb.select(self.dl_page_frame)
-        self._status(f"已添加 {count} 章到下载队列 「{comic['name']}」")
+        # 真正无差异
+        if not comic["matched"]:
+            messagebox.showinfo("提示", f"「{comic['name']}」未匹配到在线漫画，请先「扫描匹配」或「打开在线详情」")
+        else:
+            messagebox.showinfo("提示", f"「{comic['name']}」已是最新")
 
     def _local_update_all(self):
+        """全部更新：遍历所有漫画，将缺失/缺页章节加入下载队列。
+        使用实时计算的 _missing_names/_incomplete/_downloadable（非旧缓存）。"""
         total = 0
-        for c in self.local_comics:
-            missing = c.get("missing_chapters", [])
-            incomplete = c.get("incomplete_chapters", [])
-            for ch in missing:
-                self.add_dl(c["name"], c["path_word"], ch)
-                total += 1
-            for inc in incomplete:
-                self.add_dl(c["name"], c["path_word"], inc["chapter"])
-                total += 1
+        needs_refresh = []  # 有数量差异但无具体缺失列表的漫画
 
-        if total == 0:
+        for c in self.local_comics:
+            missing = c.get("_missing_names", [])
+            incomplete = c.get("_incomplete", [])
+            downloadable = c.get("_downloadable", [])
+
+            if missing or incomplete or downloadable:
+                # 有已计算的缺失项 → 直接添加
+                for ch_name in missing:
+                    ch_dict = None
+                    for rc in c.get("remote_chapters", []):
+                        if isinstance(rc, dict) and rc.get("name", "") == ch_name:
+                            ch_dict = rc
+                            break
+                    if ch_dict:
+                        self.add_dl(c["name"], c.get("path_word", ""), ch_dict)
+                        total += 1
+                for inc in incomplete:
+                    inc_name = inc.get("name", "") if isinstance(inc, dict) else ""
+                    ch_dict = None
+                    for rc in c.get("remote_chapters", []):
+                        if isinstance(rc, dict) and rc.get("name", "") == inc_name:
+                            ch_dict = rc
+                            break
+                    if ch_dict:
+                        _extra = {}
+                        if isinstance(inc, dict) and inc.get("_local_folder"):
+                            _extra["_local_folder"] = inc["_local_folder"]
+                        self.add_dl(c["name"], c.get("path_word", ""), ch_dict, force=True, **_extra)
+                        total += 1
+                for dl_name in downloadable:
+                    ch_dict = None
+                    for rc in c.get("remote_chapters", []):
+                        if isinstance(rc, dict) and rc.get("name", "") == dl_name:
+                            ch_dict = rc
+                            break
+                    if ch_dict:
+                        self.add_dl(c["name"], c.get("path_word", ""), ch_dict)
+                        total += 1
+            elif c.get("matched"):
+                # 已匹配但无具体缺失 → 检查是否有数量差异
+                remote_n = len(c.get("remote_chapters", []))
+                local_n = c.get("local_n", len(c.get("local_chapters", {})))
+                if isinstance(remote_n, int) and isinstance(local_n, int) and remote_n > local_n:
+                    needs_refresh.append(c)
+
+        # 对需要重新查询的漫画触发后台刷新+下载
+        if needs_refresh:
+            for c in needs_refresh:
+                # 找到对应 iid
+                iid = None
+                for tid in self.tree_local.get_children():
+                    vals = self.tree_local.item(tid, "values")
+                    if vals and vals[0] == c["name"]:
+                        iid = tid
+                        break
+                if iid:
+                    self._local_refresh_and_download(c, iid)
+
+        if total == 0 and not needs_refresh:
             messagebox.showinfo("提示", "所有漫画已是最新，无可更新的章节")
             return
 
-        self.nb.select(self.dl_page_frame)
-        self._status(f"已添加 {total} 个缺失/不完整章节到下载队列")
+        if total > 0:
+            self.nb.select(self.dl_page_frame)
+            self._status(f"已添加 {total} 个缺失/缺页章到下载队列"
+                          + (f"，{len(needs_refresh)} 部正在查询网络..." if needs_refresh else ""))
 
-    def add_dl(self, comic_name, path_word, chapter, force=False):
+    def add_dl(self, comic_name, path_word, chapter, force=False, **kwargs):
         ch_name = chapter.get("name", "?")
         status = "等待中"
         if force:
             status = "等待中·覆盖"
         iid = self.tree_dl.insert("", tk.END, values=(
             comic_name, ch_name, status, "0/0"))
-        self.dl_queue.append({
+        task = {
             "iid": iid, "comic_name": comic_name, "path_word": path_word,
             "chapter": chapter, "status": "等待中", "force": force,
             "_display_progress": "0/0"
-        })
+        }
+        task.update(kwargs)  # 透传额外参数（如 _local_folder 用于 base-name 回退）
+        self.dl_queue.append(task)
         self._dl_refresh()
         # 添加到队列后，若未在下载则自动开始（延迟触发，避免批量添加时反复启动）
         if not self.dl_running and not self.dl_stop:
@@ -8012,19 +10011,27 @@ class App:
     def _dl_start(self):
         if not self.dl_queue:
             return
-        # 清除所有已暂停/已停止任务的标记，使其可以重新下载
+        # 【补丁31】恢复所有 _paused 任务（不再排除"已完成"状态）。
+        # 之前要求 status!="已完成" 会导致异常状态(status="已完成"+_paused=True)的
+        # 任务永远无法被恢复——_dl_worker 的 pending 过滤会跳过"已完成"，而
+        # _dl_start 又不清除 _paused，形成死锁。
+        # 同时设置 _resumed=True 确保续传逻辑正确。
         reactivated = 0
         for q in self.dl_queue:
-            if q.get("_paused", False) and q.get("status") != "已完成":
+            if q.get("_paused", False):
                 q["_paused"] = False
-                if q.get("status") in ("已暂停", "已停止", "⏸ 已暂停", "⏹ 已停止"):
+                q["_resumed"] = True  # 标记为续传
+                # 只有非已完成状态才重置为等待中（已完成的需要 force 重新下载语义）
+                if q.get("status") in ("已暂停", "已停止", "⏸ 已暂停", "⏹ 已停止",
+                                        "暂停", "预加载完成", "预加载中...",
+                                        "获取中...", "获取章节..."):
                     q["status"] = "等待中"
                     try:
                         self.tree_dl.set(q["iid"], "状态", "等待中")
                         self.tree_dl.set(q["iid"], "进度", "0/0")
                     except Exception:
                         pass
-                    reactivated += 1
+                reactivated += 1
         # 关键修复: 把"卡在预加载阶段"的任务全部重置为等待中
         # 防止 prefetch 设了"预加载完成"状态但实际从未被下载过的任务永久卡住
         stuck_recovered = 0
@@ -8128,13 +10135,21 @@ class App:
         elif key == "chapter":
             tasks.sort(key=lambda q: q.get("chapter", {}).get("name", ""), reverse=reverse)
         elif key == "status":
-            # 状态优先级: 已完成 > 出错 > 暂停 > 等待/下载中
-            status_order = {"已完成": 0, "无内容": 1, "出错": 2, "已停止": 3,
-                            "⏹ 已停止": 3, "⏸ 已暂停": 4, "已暂停": 4,
-                            "等待中": 5, "下载中": 6, "下载中...": 6,
-                            "获取中...": 7, "获取章节...": 7, "预加载中...": 7,
-                            "预加载完成": 8, "重试中": 9}
-            tasks.sort(key=lambda q: status_order.get(q.get("status", ""), 99), reverse=reverse)
+            # 【补丁30】状态优先级: 已完成 > 出错 > 暂停 > 等待/下载中
+            # 动态百分比状态（如 "下载中 30%"、"续传 45%"）通过 _status_order_key 回退到基础状态
+            def _status_order_key(s):
+                if s in ("已完成",): return 0
+                if s in ("无内容",): return 1
+                if s in ("出错",): return 2
+                if s in ("已停止", "⏹ 已停止"): return 3
+                if s in ("⏸ 已暂停", "已暂停", "暂停"): return 4
+                if s in ("等待中", "等待中·覆盖"): return 5
+                if s.startswith("下载中") or s.startswith("续传"): return 6
+                if s in ("获取中...", "获取章节...", "预加载中..."): return 7
+                if s in ("预加载完成",): return 8
+                if s in ("重试中",): return 9
+                return 99
+            tasks.sort(key=lambda q: _status_order_key(q.get("status", "")), reverse=reverse)
         elif key == "progress":
             tasks.sort(key=lambda q: _progress_key(q), reverse=reverse)
 
@@ -8193,38 +10208,60 @@ class App:
 
     # ---- Per-Task Download Controls (右键菜单) ----
     def _dl_right_click(self, event):
-        """右键菜单: 暂停/继续/重试/删除单个任务"""
+        """右键菜单: 支持单选/多选批量操作（暂停/继续/删除）"""
         iid = self.tree_dl.identify_row(event.y)
         if not iid:
             return
-        self.tree_dl.selection_set(iid)
+        # 如果点击的行未被选中，则选中它（Ctrl多选时保留其他选择）
+        sel = self.tree_dl.selection()
+        cur_sel = self.tree_dl.selection()
+        if iid not in cur_sel:
+            self.tree_dl.selection_set(iid)
 
-        # find task by iid
-        task = None
-        for q in self.dl_queue:
-            if q["iid"] == iid:
-                task = q
-                break
-        if not task:
+        # 获取所有选中项对应的 task
+        selected_iids = self.tree_dl.selection()
+        selected_tasks = []
+        for sid in selected_iids:
+            for q in self.dl_queue:
+                if q["iid"] == sid:
+                    selected_tasks.append(q)
+                    break
+        if not selected_tasks:
             return
 
-        status = task.get("status", "")
         self._dl_menu.delete(0, tk.END)
+        n = len(selected_tasks)
 
-        if status in ("暂停", "已暂停"):
-            self._dl_menu.add_command(label="▶ 继续下载", command=lambda: self._dl_resume_task(task))
-            self._dl_menu.add_command(label="🔄 重新下载", command=lambda: self._dl_retry_task(task))
-        elif status in ("等待中", "预加载中...", "获取中..."):
-            self._dl_menu.add_command(label="⏸ 暂停", command=lambda: self._dl_pause_task(task))
-            self._dl_menu.add_command(label="❌ 删除", command=lambda: self._dl_delete_task(task))
-        elif status in ("下载中", "下载中..."):
-            self._dl_menu.add_command(label="⏸ 暂停", command=lambda: self._dl_pause_task(task))
-        elif status in ("出错", "无内容"):
-            self._dl_menu.add_command(label="🔄 重试", command=lambda: self._dl_retry_task(task))
-            self._dl_menu.add_command(label="❌ 删除", command=lambda: self._dl_delete_task(task))
+        if n == 1:
+            # 单项菜单
+            # 【补丁30】用 startswith 前缀匹配替代精确字符串匹配，
+            # 因为实际状态文本包含动态百分比，如 "下载中 30%"、"续传 45%"、"下载中 30% (2失败)"
+            task = selected_tasks[0]
+            status = task.get("status", "")
+            # 优先以 _paused 标志为准（补丁29遗留逻辑）
+            if task.get("_paused", False) or status in ("暂停", "已暂停", "⏸ 已暂停"):
+                self._dl_menu.add_command(label="▶ 继续下载", command=lambda: self._dl_resume_task(task))
+                self._dl_menu.add_command(label="🔄 重新下载", command=lambda: self._dl_retry_task(task))
+            elif (status in ("等待中", "预加载中...", "获取中...", "获取章节...", "重试中")
+                  or status.startswith("下载中") or status.startswith("续传")):
+                # 覆盖: "下载中", "下载中...", "下载中 30%", "下载中 30% (2失败)", "续传 30%" 等
+                self._dl_menu.add_command(label="⏸ 暂停", command=lambda: self._dl_pause_task(task))
+                self._dl_menu.add_command(label="❌ 删除", command=lambda: self._dl_delete_task(task))
+            elif status in ("出错", "无内容", "⚠ 无图片(已重试3次)"):
+                self._dl_menu.add_command(label="🔄 重试", command=lambda: self._dl_retry_task(task))
+                self._dl_menu.add_command(label="❌ 删除", command=lambda: self._dl_delete_task(task))
+            else:
+                # 已完成 / 已停止 / 其他未知状态
+                self._dl_menu.add_command(label="🔄 重新下载", command=lambda: self._dl_retry_task(task))
+                self._dl_menu.add_command(label="❌ 删除", command=lambda: self._dl_delete_task(task))
         else:
-            self._dl_menu.add_command(label="🔄 重新下载", command=lambda: self._dl_retry_task(task))
-            self._dl_menu.add_command(label="❌ 删除", command=lambda: self._dl_delete_task(task))
+            # 多项批量菜单
+            self._dl_menu.add_command(label=f"⏸ 暂停选中 ({n} 项)",
+                                      command=lambda tasks=selected_tasks: self._dl_batch_pause(tasks))
+            self._dl_menu.add_command(label=f"▶ 继续选中 ({n} 项)",
+                                      command=lambda tasks=selected_tasks: self._dl_batch_resume(tasks))
+            self._dl_menu.add_command(label=f"❌ 删除选中 ({n} 项)",
+                                      command=lambda tasks=selected_tasks: self._dl_batch_delete(tasks))
 
         self._dl_menu.tk_popup(event.x_root, event.y_root)
 
@@ -8235,14 +10272,24 @@ class App:
         self.tree_dl.set(task["iid"], "状态", "⏸ 已暂停")
 
     def _dl_resume_task(self, task):
-        """恢复单个任务"""
+        """恢复单个任务
+        【补丁31】恢复后如果 dl_running=True（有其他任务在下载），
+        任务会被 _dl_worker 的 new_tasks 检测自动拾取。
+        如果 dl_running=False，自动调用 _dl_start 触发下载。"""
         task["status"] = "等待中"
         task["_paused"] = False
+        # 【补丁28】标记续传：让 _download_chapter 复用已有文件夹 + 跳过已下载图片
+        task["_resumed"] = True
+        # 清除可能的完成/错误状态标记，确保 _dl_worker 能拾取
+        task.pop("_empty_retry", None)
         self.tree_dl.set(task["iid"], "状态", "等待中")
         self.tree_dl.set(task["iid"], "进度", "0/0")
-        # 如果下载没有在运行，提示用户
+        # 【补丁31】自动启动下载：如果当前没有在运行，立即开始
         if not self.dl_running:
-            self._status("任务已恢复，点击「开始下载」继续")
+            self._status("任务已恢复，自动开始下载...")
+            self._dl_start()
+        else:
+            self._status("任务已恢复，加入当前下载队列...")
 
     def _dl_retry_task(self, task):
         """重试单个任务"""
@@ -8259,6 +10306,64 @@ class App:
         self.tree_dl.delete(task["iid"])
         self.dl_queue.remove(task)
         self._dl_refresh()
+
+    # ---- 批量操作（多选右键菜单）----
+    def _dl_batch_pause(self, tasks):
+        """批量暂停选中的任务"""
+        count = 0
+        for t in tasks:
+            s = t.get("status", "")
+            if s not in ("已完成", "已暂停", "暂停", "出错", "无内容"):
+                t["status"] = "已暂停"
+                t["_paused"] = True
+                self.tree_dl.set(t["iid"], "状态", "⏸ 已暂停")
+                count += 1
+        self._status(f"已暂停 {count}/{len(tasks)} 项任务")
+
+    def _dl_batch_resume(self, tasks):
+        """批量继续选中的已暂停任务"""
+        count = 0
+        for t in tasks:
+            if t.get("status") in ("暂停", "已暂停") or t.get("_paused", False):
+                t["status"] = "等待中"
+                t["_paused"] = False
+                # 【补丁28】标记续传
+                t["_resumed"] = True
+                t.pop("_empty_retry", None)
+                self.tree_dl.set(t["iid"], "状态", "等待中")
+                self.tree_dl.set(t["iid"], "进度", "0/0")
+                count += 1
+        self._status(f"已恢复 {count}/{len(tasks)} 项任务")
+        # 【补丁31】自动启动下载
+        if count > 0:
+            if not self.dl_running:
+                self._status(f"{count} 项任务已恢复，自动开始下载...")
+                self._dl_start()
+            else:
+                self._status(f"{count} 项任务已加入当前下载队列")
+
+    def _dl_batch_delete(self, tasks):
+        """批量删除选中的任务（需确认）"""
+        n = len(tasks)
+        # 过滤出可删除的（排除正在下载的）
+        downloadable = [t for t in tasks if t.get("status") not in ("下载中", "下载中...")]
+        running = n - len(downloadable)
+        if running > 0:
+            if not messagebox.askyesno("确认删除",
+                    f"选中 {n} 项中有 {running} 项正在下载。\n"
+                    f"只能删除未在下载的 {len(downloadable)} 项，是否继续？"):
+                return
+        elif not messagebox.askyesno("确认删除", f"确定要删除选中的 {n} 项下载任务吗？"):
+            return
+
+        for t in downloadable:
+            try:
+                self.tree_dl.delete(t["iid"])
+                self.dl_queue.remove(t)
+            except ValueError:
+                pass
+        self._dl_refresh()
+        self._status(f"已删除 {len(downloadable)} 项任务")
 
     def _dl_worker(self):
         delay_sec = self.dl_delay_ms.get() / 1000.0
@@ -8379,13 +10484,23 @@ class App:
                     _refill_prefetch()
                     # 并发模式下节流更新本地库存（每 3 秒最多一次）
                     self.root.after(0, self._maybe_refresh_local)
-                    # 关键: 检测下载期间新加入的任务（如用户点击"下载缺失"）
-                    # 防止任务永远卡在"预加载完成"状态
+                    # 关键: 检测下载期间新加入的任务（如用户点击"下载缺失"/"继续下载"）
+                    # 【补丁31】增强：即使任务 id 已在 submitted_ids 中（之前已提交过但被暂停/停止），
+                    # 如果当前状态是活跃的(等待中等)且有 _resumed 标志，说明用户刚点了"继续下载"，
+                    # 需要重新提交执行续传。
                     submitted_ids = {id(t) for t in futures.values()}
-                    new_tasks = [t for t in self.dl_queue
-                                 if id(t) not in submitted_ids
-                                 and t["status"] not in ("已完成", "已暂停", "无内容", "出错", "⚠ 无图片(已重试3次)")
-                                 and not t.get("_paused", False)]
+                    new_tasks = []
+                    for t in self.dl_queue:
+                        tid = id(t)
+                        is_new = tid not in submitted_ids
+                        is_resumed = t.get("_resumed", False) and t["status"] == "等待中"
+                        if (is_new or is_resumed) \
+                                and t["status"] not in ("已完成", "已暂停", "无内容", "出错", "⚠ 无图片(已重试3次)") \
+                                and not t.get("_paused", False):
+                            new_tasks.append(t)
+                            # 清除 _resumed 防止重复提交
+                            if is_resumed:
+                                t["_resumed_submitted"] = True
                     for nt in new_tasks:
                         try:
                             new_f = executor.submit(self._download_chapter, nt, delay_sec, max_retries, img_workers)
@@ -8478,8 +10593,9 @@ class App:
         dlg.after(10000, dlg.destroy)
 
     def _auto_refresh_local(self):
-        """下载完成后自动增量更新本地库存（轻量级，不重新搜索API）"""
-        threading.Thread(target=self._quick_local_refresh, daemon=True).start()
+        """下载完成后自动增量更新本地库存（轻量级，不重新搜索API）。
+        传入 save_on_done=True：刷新完成后将最新状态写入本地库存 JSON 缓存。"""
+        threading.Thread(target=lambda: self._quick_local_refresh(save_on_done=True), daemon=True).start()
 
     def _maybe_refresh_local(self):
         """节流调用 — 每 3 秒最多刷新一次本地库存（并发下载防抖）"""
@@ -8490,8 +10606,10 @@ class App:
             self._last_local_refresh = t
             threading.Thread(target=self._quick_local_refresh, daemon=True).start()
 
-    def _quick_local_refresh(self):
-        """快速增量刷新：扫描本地文件，添加新漫画/更新已有漫画的章节数和缺失信息"""
+    def _quick_local_refresh(self, save_on_done=False):
+        """快速增量刷新：扫描本地文件，添加新漫画/更新已有漫画的章节数和缺失信息
+        save_on_done=True 时（仅下载完全完成后调用）刷新完写入本地库存 JSON 缓存；
+        下载过程中调用的刷新不写 JSON，避免写入不完整的下载数据。"""
         import os
         IMG_EXTS = (".webp", ".jpg", ".jpeg", ".png")
         local_data = {}
@@ -8588,10 +10706,30 @@ class App:
                                         continue
                             if (isinstance(act, int) and act > 0
                                 and local_name_count.get(ch_name, 0) > 0):
+                                # 【关键修复】验证当前文件夹实际图片数（重启后续下载可能已补全）
+                                # manifest 可能记录了旧的 partial 下载数据（如 actual=20），
+                                # 但文件夹现在已有全部图片（61张）。必须以文件夹为准。
+                                current_local = chapters.get(ch_name, 0)
+                                if isinstance(exp, int) and exp > 0 and current_local >= exp:
+                                    # 文件夹已完整 → 更新 manifest 为 complete，视为已下载
+                                    existing_manifest[ch_name] = {
+                                        "expected": exp, "actual": current_local,
+                                        "status": "complete"
+                                    }
+                                    try:
+                                        _save_dm_manifest(
+                                            self.download_dir, name, existing_manifest,
+                                            existing_manifest.get("comic_status", ""),
+                                            existing_manifest.get("comic_types"))
+                                    except Exception:
+                                        pass
+                                    local_name_count[ch_name] -= 1
+                                    continue
+                                # 仍未完整：用当前文件夹实际数（非旧 manifest 数）
                                 local_name_count[ch_name] -= 1
                                 new_incomplete.append({
                                     "chapter": ch,
-                                    "local": act,
+                                    "local": current_local,
                                     "remote": exp if isinstance(exp, int) and exp > 0 else remote_size,
                                 })
                                 continue
@@ -8606,6 +10744,23 @@ class App:
                                     "local": local_count,
                                     "remote": remote_size,
                                 })
+                            continue
+                        # 2.5. 【补丁25】Base-name 回退：远程"第6話(默認認)"可能对应本地"第6话"
+                        # 精确名不命中时，去掉 (group) 后缀再试一次
+                        _bn = ch_name.rsplit("(", 1)[0].strip()
+                        if (_bn and _bn != ch_name
+                                and local_name_count.get(_bn, 0) > 0):
+                            local_name_count[_bn] -= 1
+                            _local_cnt = chapters.get(_bn, 0)
+                            if (isinstance(remote_size, int) and remote_size > 0
+                                    and _local_cnt < remote_size):
+                                new_incomplete.append({
+                                    "chapter": ch,
+                                    "local": _local_cnt,
+                                    "remote": remote_size,
+                                    "_local_folder": _bn,
+                                })
+                            # 即使页数已够也消耗计数（避免后续重复归入 missing）
                             continue
                         # 3. 完全缺失
                         new_missing.append(ch)
@@ -8630,14 +10785,52 @@ class App:
                 })
                 added += 1
 
-        if updated or added or missing_updated:
-            def _apply_refresh(u=updated, a=added, m=missing_updated):
-                msg = f"本地库存已刷新（+{a}部新增, ~{u}部更新, {m}部缺失信息更新）"
+        # 检测已删除的漫画文件夹（从本地库存中移除）
+        removed = 0
+        disk_names = set(local_data.keys())
+        surviving = []
+        for c in self.local_comics:
+            if c["name"] not in disk_names:
+                # 文件夹已从磁盘删除，移除此条目
+                removed += 1
+                # 清除封面缓存
+                cache = getattr(self, '_cover_cache', {})
+                if c["name"] in cache:
+                    del cache[c["name"]]
+            else:
+                surviving.append(c)
+        if removed:
+            self.local_comics = surviving
+
+        if updated or added or missing_updated or removed:
+            def _apply_refresh(u=updated, a=added, m=missing_updated, r=removed):
+                parts = []
+                if a: parts.append(f"+{a}部新增")
+                if u: parts.append(f"~{u}部更新")
+                if m: parts.append(f"{m}部缺失更新")
+                if r: parts.append(f"-{r}部已删除")
+                msg = "本地库存已刷新（" + ", ".join(parts) + ")" if parts else "本地库存已刷新"
                 self._status(msg)
                 self._local_rebuild_tree()
             self.root.after(0, _apply_refresh)
         else:
             self.root.after(0, lambda: self._status("全部下载完成"))
+
+        # 仅当下载完全完成后（save_on_done=True）才持久化本地库存 JSON，
+        # 避免下载中途写入不完整的章节数据
+        if save_on_done:
+            try:
+                self._save_local_cache()
+            except Exception:
+                pass
+
+        # 通知所有打开的章节列表窗口（DetailWindow）实时刷新缺页/已下载状态。
+        # 下载过程中（节流调用）也会走到这里 → 实现真正的"实时更新"；
+        # 全部下载完成后同样刷新一次，确保缺页标记被清除。
+        try:
+            self.root.after(0, refresh_open_detail_windows)
+        except Exception:
+            pass
 
     def _prefetch_content(self, task):
         """后台预加载章节图片列表，存入缓存供 _download_chapter 使用"""
@@ -8754,9 +10947,12 @@ class App:
             if progress is not None:
                 self.tree_dl.set(task["iid"], "进度", progress)
 
-        # 强制重置状态：避免 prefetch 留下的"预加载完成"显示在前面
-        # 同时确保 _paused=False (即便之前被误设)
-        task["_paused"] = False
+        # 【补丁30】不再无条件重置 _paused=False。
+        # 入口已有 _paused 检查(10896行)，若真 paused 会直接 return。
+        # 无条件重置会导致竞态：用户在"等待中"时点暂停→_paused=True→
+        # _dl_worker 调用本函数→入口检查(因GIL时序)恰好还没看到→执行到这里把 _paused 清掉了
+        if task.get("_paused", False):
+            return  # 二次确认：防止入口到此处之间被暂停
         task["status"] = "获取中..."
         self.root.after(0, lambda t=task: _safe_set("获取章节...", "等待API..."))
 
@@ -8832,25 +11028,65 @@ class App:
 
             folder = os.path.join(self.download_dir, task["comic_name"], ch_name)
 
-            # ---- 处理跨分组同名章节：如果文件夹已存在且有内容，使用分组后缀名 ----
-            # 例如 default组的"第156话"已下载，單行本组的"第156话"下载到"第156话(單行本)"
+            # ---- 处理跨分组同名章节 / 续传已有文件夹 ----
+            # 【补丁26】区分两种场景：
+            #   A) 同一章节部分下载续传（force=True 或 _local_folder 有值）→ 直接用已有文件夹
+            #   B) 不同分组同名章节（普通下载，文件夹被其他组占用）→ 加后缀建新文件夹
             _actual_ch_name = ch_name  # 用于 manifest 的实际 key
-            if os.path.isdir(folder):
-                # 检查文件夹是否已有图片内容（非空下载）
+            _use_local = task.get("_local_folder", "")
+            # 【补丁28】_resumed: 暂停后继续的任务也视为续传（复用已有文件夹，不新建重复文件夹）
+            _is_continue = task.get("force", False) or bool(_use_local) or task.get("_resumed", False)
+
+            def _count_imgs(_d):
                 try:
-                    has_content = any(
-                        f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png'))
-                        for f in os.listdir(folder)
-                    )
+                    return sum(1 for f in os.listdir(_d)
+                               if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')))
                 except Exception:
-                    has_content = False
-                if has_content:
-                    # 文夹已存在且有内容 → 使用分组后缀避免覆盖
-                    group_tag = task["chapter"].get("_group_name", "") or task["chapter"].get("_group", "")
-                    if group_tag:
-                        _actual_ch_name = f"{ch_name}({group_tag})"
-                        folder = os.path.join(self.download_dir, task["comic_name"], _actual_ch_name)
-                        task["_actual_ch_name"] = _actual_ch_name  # 记录供后续 manifest 使用
+                    return 0
+
+            if _use_local and _use_local != ch_name:
+                # base-name 回退匹配：remote "第6話(默認認)" → 本地 "第6话"
+                _actual_ch_name = _use_local
+                folder = os.path.join(self.download_dir, task["comic_name"], _use_local)
+                task["_actual_ch_name"] = _actual_ch_name
+            elif _is_continue:
+                # 【补丁29】续传/覆盖：必须回到「上次实际写入」的文件夹，否则找不到部分图片 → 误判从0重下。
+                # 优先用首次运行时记录的 _actual_ch_name；若会话重启丢失该值，则重检测
+                # （候选：记录的 > 纯章名 > 带分组后缀名）选「图片数最多」的那个文件夹。
+                _stored = task.get("_actual_ch_name", "")
+                grp = task["chapter"].get("_group_name", "") or task["chapter"].get("_group", "")
+                candidates = []
+                if _stored:
+                    candidates.append(_stored)
+                candidates.append(ch_name)
+                if grp:
+                    candidates.append(f"{ch_name}({grp})")
+                best = None
+                best_n = -1
+                for cand in candidates:
+                    cf = os.path.join(self.download_dir, task["comic_name"], cand)
+                    if os.path.isdir(cf):
+                        cnt = _count_imgs(cf)
+                        if cnt > best_n:
+                            best_n = cnt
+                            best = cand
+                if best:
+                    _actual_ch_name = best
+                    folder = os.path.join(self.download_dir, task["comic_name"], best)
+                else:
+                    folder = os.path.join(self.download_dir, task["comic_name"], ch_name)
+                task["_actual_ch_name"] = _actual_ch_name
+            else:
+                # 非续传：检测「跨组冲突」——文件夹已被其他分组占用 → 加后缀避免覆盖
+                if os.path.isdir(folder):
+                    has_content = _count_imgs(folder) > 0
+                    if has_content:
+                        group_tag = task["chapter"].get("_group_name", "") or task["chapter"].get("_group", "")
+                        if group_tag:
+                            _actual_ch_name = f"{ch_name}({group_tag})"
+                            folder = os.path.join(self.download_dir, task["comic_name"], _actual_ch_name)
+                task["_actual_ch_name"] = _actual_ch_name
+            # _is_continue=True 时：直接使用已有文件夹（即使有内容也继续写入）
             os.makedirs(folder, exist_ok=True)
 
             # ---- 构建下载任务列表 ----
@@ -8869,15 +11105,32 @@ class App:
                 ext = ".webp" if ".webp" in img_url else ".jpg"
                 fname = os.path.join(folder, f"{idx_str}{ext}")
 
-                if not task.get("force") and os.path.exists(fname):
-                    already_done += 1
-                    continue
+                # 【补丁28】续传跳过逻辑：
+                #  - 普通下载(force=False)：跳过已存在且非空的图片
+                #  - 覆盖下载(force=True，首次"更新/补缺页")：不跳过，整章重下以修复缺页
+                #  - 续传(force=True 但 _resumed=True，即暂停后继续)：仍跳过已存在图片，从断点续传
+                #  只跳过 size>0 的文件，避免把上一次失败的 0 字节/截断残文件误判为已完成
+                _skip_existing = (not task.get("force")) or task.get("_resumed", False)
+                if _skip_existing:
+                    try:
+                        if os.path.exists(fname) and os.path.getsize(fname) > 0:
+                            already_done += 1
+                            continue
+                    except OSError:
+                        pass
 
                 download_tasks.append((img_idx, img_url, fname))
 
             total_to_download = len(download_tasks)
             dl_count = already_done   # 已存在的 + 已下载的
             fail_count = 0
+
+            # 【补丁28】续传时预置进度显示（已从 N 张续传，而非 0）
+            if already_done > 0 and task.get("_resumed", False):
+                pct = int(already_done / total_imgs * 100) if total_imgs > 0 else 0
+                self.root.after(0, lambda t=task, dc=already_done, ti=total_imgs, p=pct: (
+                    self.tree_dl.set(t["iid"], "状态", f"续传 {p}%"),
+                    self.tree_dl.set(t["iid"], "进度", f"{dc}/{ti}")))
 
             if total_to_download == 0:
                 # 所有图片已存在
