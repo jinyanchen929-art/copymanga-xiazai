@@ -22,7 +22,7 @@ echo "==> 2/5 aapt2 link"
   --manifest AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 6 --version-name 1.5 \
+  --version-code 7 --version-name 1.6 \
   -o "$OUT/app-unsigned.apk" "$OUT/res.zip"
 
 echo "==> 3/5 javac"
@@ -53,7 +53,15 @@ cp "$OUT/app-unsigned.apk" "$OUT/app-with-dex.apk"
 
 KS="keystore.jks"
 "$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:copymanga --key-pass pass:copymanga \
-  --out CopyMangaMobile_1.5.apk "$OUT/app-aligned.apk"
+  --out CopyMangaMobile_1.6.apk "$OUT/app-aligned.apk"
+
+# 校验：manifest 硬编码的版本号必须与构建参数一致（aapt2 --version-name 不会覆盖 manifest）
+MF_VER=$("$BT/aapt2.exe" dump badging CopyMangaMobile_1.6.apk 2>/dev/null | grep -o "versionName='[^']*'" | head -1 | cut -d"'" -f2)
+if [ "$MF_VER" != "1.6" ]; then
+  echo "!! 版本号不一致：APK 内为 '$MF_VER'，期望 '1.6'"
+  echo "   请同步修改 AndroidManifest.xml 的 android:versionName"
+  exit 1
+fi
 
 echo "==> 完成"
-ls -la CopyMangaMobile_1.5.apk
+ls -la CopyMangaMobile_1.6.apk
