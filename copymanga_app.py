@@ -1833,33 +1833,68 @@ class DetailWindow(tk.Toplevel):
         self.ch_tree.bind("<Button-3>", self._on_right_click)
         # bind double-click to open reader
         self.ch_tree.bind("<Double-1>", self._on_double_click)
+        # 【v169】拖拽框选：按住左键上下拖动，连选起始行到当前行的整段
+        self._drag_anchor = None
+        self.ch_tree.bind("<Button-1>", self._on_drag_start, add="+")
+        self.ch_tree.bind("<B1-Motion>", self._on_drag_move, add="+")
 
         # ---- Bottom hint bar ----
         hint_bar = ttk.Frame(self, padding=(10, 4))
         hint_bar.pack(fill=tk.X)
-        ttk.Label(hint_bar, text="[提示] 单击选择章节下载 · 双击打开阅读器",
+        ttk.Label(hint_bar,
+                  text="[提示] 单击选择 · Ctrl 多选 · Shift 连选（已下载章节也可选中→覆盖重下） · 右键批量操作 · 双击阅读",
                   foreground="#888", font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT)
 
         self._load()
 
+    def _on_drag_start(self, event):
+        """记录拖拽框选起点行（列头/空白区域忽略）"""
+        try:
+            row = self.ch_tree.identify_row(event.y)
+            region = self.ch_tree.identify_region(event.x, event.y)
+            self._drag_anchor = row if (row and region == "cell") else None
+        except Exception:
+            self._drag_anchor = None
+
+    def _on_drag_move(self, event):
+        """拖拽过程中实时连选 [起点行, 当前行]（含已下载章节）"""
+        if not self._drag_anchor:
+            return
+        try:
+            cur = self.ch_tree.identify_row(event.y)
+            if not cur:
+                return
+            children = list(self.ch_tree.get_children())
+            i1 = children.index(self._drag_anchor)
+            i2 = children.index(cur)
+            lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+            self.ch_tree.selection_set(children[lo:hi + 1])
+        except (ValueError, IndexError):
+            pass
+
     def _on_sel_change(self, event):
-        """Update selected count, auto-deslect fully-downloaded (complete) chapters"""
-        for iid in self.ch_tree.selection():
-            if "complete" in self.ch_tree.item(iid, "tags"):
-                self.ch_tree.selection_remove(iid)
-        n = len(self.ch_tree.selection())
-        self.lbl_sel.config(text=f"已选: {n}")
+        """更新已选计数。
+        【v169】不再自动剔除「已下载」章节——允许框选/连选已下载章节做批量覆盖下载。"""
+        sel = self.ch_tree.selection()
+        n = len(sel)
+        n_done = sum(1 for iid in sel
+                     if "complete" in (self.ch_tree.item(iid, "tags") or ()))
+        if n_done:
+            self.lbl_sel.config(text=f"已选: {n}（{n_done} 章将覆盖）",
+                                foreground="#e65100")
+            self.btn_dl.config(text=f">> 覆盖下载选中 ({n})")
+        else:
+            self.lbl_sel.config(text=f"已选: {n}", foreground="#1976d2")
+            self.btn_dl.config(text=">> 下载选中章节")
 
     # ---- Selection methods ----
     def _sel_all(self):
+        """全选（包含已下载章节，用于批量覆盖下载）"""
         children = self.ch_tree.get_children()
         if children:
-            # only select non-complete chapters (incomplete + none)
-            sel = [iid for iid in children
-                   if "complete" not in self.ch_tree.item(iid, "tags")]
-            if sel:
-                self.ch_tree.selection_set(*sel)
-                self.lbl_sel.config(text=f"已选: {len(sel)}")
+            self.ch_tree.selection_set(*children)
+            self.lbl_sel.config(text=f"已选: {len(children)}")
+            self._on_sel_change(None)
 
     def _sel_none(self):
         children = self.ch_tree.get_children()
@@ -1868,22 +1903,15 @@ class DetailWindow(tk.Toplevel):
             self.lbl_sel.config(text="已选: 0")
 
     def _sel_inv(self):
+        """反选（全量取反，含已下载章节）"""
         all_iids = list(self.ch_tree.get_children())
         cur = set(self.ch_tree.selection())
-        # only consider non-complete chapters
-        candidates = [iid for iid in all_iids
-                      if "complete" not in self.ch_tree.item(iid, "tags")]
-        cur_candidates = cur & set(candidates)
-        new_sel = [iid for iid in candidates if iid not in cur_candidates]
+        new_sel = [iid for iid in all_iids if iid not in cur]
+        if cur:
+            self.ch_tree.selection_remove(*cur)
         if new_sel:
-            if cur:
-                self.ch_tree.selection_remove(*cur)
             self.ch_tree.selection_set(*new_sel)
-            self.lbl_sel.config(text=f"已选: {len(new_sel)}")
-        else:
-            if cur:
-                self.ch_tree.selection_remove(*cur)
-            self.lbl_sel.config(text="已选: 0")
+        self._on_sel_change(None)
 
     # ---- Load chapters ----
     def _refresh_meta_manual(self):
@@ -2526,35 +2554,58 @@ class DetailWindow(tk.Toplevel):
                 pass
 
     def _on_right_click(self, event):
-        """Right-click: show context menu for complete chapters (overwrite) or incomplete (retry)"""
+        """右键菜单：支持多选批量下载；已下载章节可覆盖重下。
+        【v169】不再限定 complete/incomplete，所有章节都能右键操作。"""
         row = self.ch_tree.identify_row(event.y)
         if not row:
             return
-        tags = self.ch_tree.item(row, "tags")
-        if "complete" not in tags and "incomplete" not in tags:
-            return
+        # 若右键的行不在当前选中集合里 → 先把它设为唯一选中
+        sel = self.ch_tree.selection()
+        if row not in sel:
+            self.ch_tree.selection_set(row)
+            sel = (row,)
         idx = self.ch_tree.index(row)
-        if idx >= len(self.chapters_data):
-            return
-        ch = self.chapters_data[idx]
+        ch = self.chapters_data[idx] if idx < len(self.chapters_data) else None
 
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label="覆盖下载", command=lambda c=ch: self._force_download(c))
-        
-        # 检查是否有本地文件可阅读
-        comic_name = self.comic.get("name", "")
-        ch_name = ch.get("name", "")
-        local_folder = os.path.join(self.download_dir, comic_name, ch_name)
-        if os.path.isdir(local_folder):
-            IMG_EXTS = (".webp", ".jpg", ".jpeg", ".png")
-            has_imgs = any(
-                f.lower().endswith(IMG_EXTS) and os.path.isfile(os.path.join(local_folder, f))
-                for f in os.listdir(local_folder)
-            )
-            if has_imgs:
-                menu.add_command(label="📖 本地阅读",
-                    command=lambda c=ch: self._open_local_reader(c))
-        
+        n = len(sel)
+        # 多选 → 批量项
+        if n > 1:
+            n_done = sum(1 for iid in sel
+                         if "complete" in (self.ch_tree.item(iid, "tags") or ()))
+            label = f"⬇ 下载选中 {n} 章"
+            if n_done:
+                label += f"（{n_done} 章覆盖重下）"
+            menu.add_command(label=label, command=self._do_download)
+            menu.add_separator()
+        if ch is not None:
+            tags = self.ch_tree.item(row, "tags") or ()
+            if "complete" in tags:
+                menu.add_command(label="🔁 覆盖重新下载此章",
+                                 command=lambda c=ch: self._force_download(c))
+            else:
+                menu.add_command(label="⬇ 下载此章",
+                                 command=lambda c=ch: self._force_download(c))
+            # 有本地图片则可本地阅读
+            comic_name = self.comic.get("name", "")
+            ch_name = ch.get("name", "")
+            local_folder = os.path.join(self.download_dir, comic_name, ch_name)
+            if os.path.isdir(local_folder):
+                IMG_EXTS = (".webp", ".jpg", ".jpeg", ".png")
+                try:
+                    has_imgs = any(
+                        f.lower().endswith(IMG_EXTS)
+                        and os.path.isfile(os.path.join(local_folder, f))
+                        for f in os.listdir(local_folder)
+                    )
+                except OSError:
+                    has_imgs = False
+                if has_imgs:
+                    menu.add_command(label="📖 本地阅读",
+                        command=lambda c=ch: self._open_local_reader(c))
+        if n > 1:
+            menu.add_separator()
+            menu.add_command(label="取消选择", command=self._sel_none)
         menu.post(event.x_root, event.y_root)
 
     def _force_download(self, chapter):
@@ -2637,28 +2688,49 @@ class DetailWindow(tk.Toplevel):
                                  "• 章节数据加载不完整")
 
     def _do_download(self):
+        """下载选中章节（含已下载章节 → 覆盖重新下载）。
+        【v169】支持框选/Ctrl/Shift 连选已下载章节批量覆盖下载。"""
         sels = self.ch_tree.selection()
         if not sels:
-            messagebox.showinfo("提示", "请至少选择一个章节（已完整下载的不可选）")
+            messagebox.showinfo("提示",
+                "请先选择章节：\n"
+                "• 单击单章 · Ctrl 点击多选 · Shift 连选\n"
+                "• 或点「全选」——已下载章节同样可选中（会覆盖重下）")
             return
         comic_name = self.comic.get("name", "??")
         pw = self.comic.get("path_word", "")
-        count = 0
-        for iid in sels:
+        # 收集选中章节（按列表顺序）
+        picked = []
+        for iid in sorted(sels, key=lambda i: self.ch_tree.index(i)):
             idx = self.ch_tree.index(iid)
             if idx < len(self.chapters_data):
-                # only add non-complete chapters
                 tags = self.ch_tree.item(iid, "tags") or ()
-                if "complete" not in tags:
-                    ch = self.chapters_data[idx]
-                    # 【补丁26】缺页/未下载章节用 force=True → 续传已有文件夹
-                    # 避免检测到文件夹有内容时误建「第6話(默認認)」重复文件夹
-                    _force = "incomplete" in tags or "missing" in tags
-                    kw = {"force": _force} if _force else {}
-                    self.add_dl(comic_name, pw, ch, **kw)
-                    count += 1
+                picked.append((self.chapters_data[idx], tags))
+        if not picked:
+            return
+        n_complete = sum(1 for _, t in picked if "complete" in t)
+        # 含已下载章节 → 二次确认（覆盖会清空旧图重下）
+        if n_complete:
+            if not messagebox.askyesno("覆盖下载确认",
+                    f"选中的 {len(picked)} 章中有 {n_complete} 章已下载完成。\n\n"
+                    "继续将对这些章节【覆盖重新下载】：\n"
+                    "• 先清空旧图片，再按网页正确页序重下\n"
+                    "• 可随时暂停/停止\n\n确定继续？"):
+                return
+        count = 0
+        for ch, tags in picked:
+            # complete/incomplete/missing 一律 force=True：
+            # 覆盖旧图并按正确页序重写（complete 也需覆盖）
+            _force = ("complete" in tags or "incomplete" in tags or "missing" in tags)
+            kw = {"force": _force} if _force else {}
+            self.add_dl(comic_name, pw, ch, **kw)
+            count += 1
         self.destroy()
-        messagebox.showinfo("完成", f"已添加 {count} 个章节到下载队列")
+        if n_complete:
+            messagebox.showinfo("完成",
+                f"已添加 {count} 个章节到下载队列\n（其中 {n_complete} 章为覆盖重下）")
+        else:
+            messagebox.showinfo("完成", f"已添加 {count} 个章节到下载队列")
 
 
 # ============================================================
