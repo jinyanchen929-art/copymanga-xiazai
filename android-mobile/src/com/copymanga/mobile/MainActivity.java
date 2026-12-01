@@ -1,0 +1,1249 @@
+package com.copymanga.mobile;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** 主界面：底部导航 5 页（发现 / 搜索 / 下载 / 书架 / 设置） */
+public class MainActivity extends Activity implements Downloader.Listener {
+
+    private final ExecutorService net = Executors.newFixedThreadPool(3);
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private FrameLayout content;
+    private LinearLayout navBar;
+    private final List<View> pages = new ArrayList<>();
+    private final List<LinearLayout> navItems = new ArrayList<>();
+    private int curTab = -1;
+
+    // 发现页（最新 / 推荐 / 排行榜）
+    private final String[] DISC_TABS = {"最新", "推荐", "排行榜"};
+    private final String[] RANK_TABS = {"日榜", "周榜", "月榜"};
+    private int discTab = 0;
+    private int rankPeriod = 0;
+    private String rankChannel = "male";   // male / female
+    private LinearLayout channelRow;
+    private android.webkit.WebView rankWebView;
+    private int rankHostIdx = 0;
+    private final List<TextView> channelTabViews = new ArrayList<>();
+    private final ComicAdapter[] discAdapters = new ComicAdapter[3];
+    private final ListView[] discLists = new ListView[3];
+    private final int[] discOffset = new int[3];
+    private final boolean[] discLoading = new boolean[3];
+    private final TextView[] discFoot = new TextView[3];
+    private final List<Api.Comic>[] discData = new List[]{new ArrayList<>(), new ArrayList<>(), new ArrayList<>()};
+    private LinearLayout discStack;
+    private LinearLayout rankRow;
+    private final List<TextView> discTabViews = new ArrayList<>();
+    private final List<TextView> rankTabViews = new ArrayList<>();
+
+    // 搜索
+    private ComicAdapter searchAdapter;
+    private ListView searchList;
+    private EditText searchInput;
+    private int searchOffset = 0;
+    private boolean searchLoading = false;
+    private String searchWord = "";
+    private TextView searchFoot;
+
+    // 下载
+    private DownloadAdapter dlAdapter;
+    private ListView dlList;
+    private TextView dlEmpty, dlSummary;
+
+    // 书架
+    private GridAdapter libAdapter;
+    private ListView libList;
+    private TextView libEmpty;
+    private final List<LocalItem> libItems = new ArrayList<>();
+
+    static class LocalItem {
+        String comic;
+        final List<String> chapters = new ArrayList<>();
+        int imageCount;
+        String coverFile;
+        String lastChapter = "";
+        int lastPage = 0, lastTotal = 0;
+    }
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        ImgLoader.init(getApplicationContext());
+        Downloader.get(this).addListener(this);
+        buildRoot();
+        switchTab(0);
+    }
+
+    @Override
+    protected void onDestroy() {
+        Downloader.get(this).removeListener(this);
+        super.onDestroy();
+    }
+
+    // ---------------- 骨架 ----------------
+
+    private void buildRoot() {
+        LinearLayout root = Ui.vertical(this);
+        root.setBackgroundColor(Ui.BG);
+
+        content = new FrameLayout(this);
+        root.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        navBar = Ui.horizontal(this);
+        navBar.setBackgroundColor(Ui.CARD);
+        navBar.setElevation(Ui.dp(this, 8));
+        root.addView(navBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 58)));
+
+        String[][] tabs = {{"🔥", "发现"}, {"🔍", "搜索"}, {"⬇", "下载"}, {"📚", "书架"}, {"⚙️", "设置"}};
+        for (int i = 0; i < tabs.length; i++) {
+            final int idx = i;
+            LinearLayout item = Ui.vertical(this);
+            item.setGravity(Gravity.CENTER);
+            item.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            item.setBackground(getSelectableBg());
+
+            TextView icon = Ui.text(this, tabs[i][0], 18, Ui.TEXT2, false);
+            icon.setGravity(Gravity.CENTER);
+            TextView label = Ui.text(this, tabs[i][1], 10.5f, Ui.TEXT2, false);
+            label.setGravity(Gravity.CENTER);
+            item.addView(icon);
+            item.addView(label);
+            item.setTag(new TextView[]{icon, label});
+            item.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { switchTab(idx); }
+            });
+            navBar.addView(item);
+            navItems.add(item);
+        }
+        setContentView(root);
+    }
+
+    private android.graphics.drawable.Drawable getSelectableBg() {
+        android.util.TypedValue tv = new android.util.TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
+                && tv.resourceId != 0) {
+            return getResources().getDrawable(tv.resourceId);
+        }
+        return null;
+    }
+
+    private void switchTab(int idx) {
+        if (curTab == idx) return;
+        curTab = idx;
+        content.removeAllViews();
+        ensurePage(idx);
+        content.addView(pages.get(idx));
+        for (int i = 0; i < navItems.size(); i++) {
+            TextView[] ts = (TextView[]) navItems.get(i).getTag();
+            boolean on = (i == idx);
+            ts[0].setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            ts[1].setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            ts[1].setTypeface(null, on ? android.graphics.Typeface.BOLD
+                    : android.graphics.Typeface.NORMAL);
+        }
+        if (idx == 2) refreshDownloadPage();
+        if (idx == 3) loadLibrary();
+    }
+
+    private void ensurePage(int idx) {
+        while (pages.size() <= idx) pages.add(null);
+        if (pages.get(idx) != null) return;
+        try {
+            switch (idx) {
+                case 0: pages.set(0, buildDiscover()); break;
+                case 1: pages.set(1, buildSearch()); break;
+                case 2: pages.set(2, buildDownloads()); break;
+                case 3: pages.set(3, buildLibrary()); break;
+                default: pages.set(4, buildSettings()); break;
+            }
+        } catch (Throwable t) {
+            TextView err = Ui.text(this, "页面构建失败：\n" + android.util.Log.getStackTraceString(t),
+                    10, Ui.WARNING, false);
+            err.setPadding(Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
+            pages.set(idx, err);
+            android.util.Log.e("CopyManga", "build page " + idx + " failed", t);
+        }
+    }
+
+    // ---------------- 发现（最新 / 推荐 / 排行榜） ----------------
+
+    private View buildDiscover() {
+        LinearLayout page = Ui.vertical(this);
+
+        // 标题行
+        LinearLayout head = Ui.horizontal(this);
+        head.setBackgroundColor(Ui.CARD);
+        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 4));
+        head.addView(Ui.text(this, "发现", 19, Ui.TEXT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView refresh = Ui.text(this, "⟳ 刷新", 12.5f, Ui.PRIMARY, true);
+        refresh.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        refresh.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        refresh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { loadDisc(discTab, true); }
+        });
+        head.addView(refresh);
+        page.addView(head);
+
+        // 分类 Tab：最新 / 推荐 / 排行榜
+        LinearLayout tabRow = Ui.horizontal(this);
+        tabRow.setBackgroundColor(Ui.CARD);
+        tabRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 2), Ui.dp(this, 12), Ui.dp(this, 8));
+        discTabViews.clear();
+        for (int i = 0; i < DISC_TABS.length; i++) {
+            final int idx = i;
+            TextView t = Ui.text(this, DISC_TABS[i], 14, Ui.TEXT2, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, Ui.dp(this, 7), 0, Ui.dp(this, 7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = Ui.dp(this, 4);
+            lp.rightMargin = Ui.dp(this, 4);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { selectDiscTab(idx); }
+            });
+            tabRow.addView(t);
+            discTabViews.add(t);
+        }
+        page.addView(tabRow);
+
+        // 排行榜频道（男频 / 女频）
+        channelRow = Ui.horizontal(this);
+        channelRow.setBackgroundColor(Ui.CARD);
+        channelRow.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), Ui.dp(this, 2));
+        channelTabViews.clear();
+        String[] CH = {"男频", "女频"};
+        String[] CHV = {"male", "female"};
+        for (int i = 0; i < CH.length; i++) {
+            final String val = CHV[i];
+            TextView t = Ui.text(this, CH[i], 13, Ui.TEXT2, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = Ui.dp(this, 60);
+            lp.rightMargin = Ui.dp(this, 60);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { selectChannel(val); }
+            });
+            channelRow.addView(t);
+            channelTabViews.add(t);
+        }
+        channelRow.setVisibility(View.GONE);
+        page.addView(channelRow);
+
+        // 排行榜时间范围（仅排行榜显示）
+        rankRow = Ui.horizontal(this);
+        rankRow.setBackgroundColor(Ui.CARD);
+        rankRow.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), Ui.dp(this, 8));
+        rankTabViews.clear();
+        for (int i = 0; i < RANK_TABS.length; i++) {
+            final int idx = i;
+            TextView t = Ui.text(this, RANK_TABS[i], 12, Ui.TEXT2, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, Ui.dp(this, 5), 0, Ui.dp(this, 5));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = Ui.dp(this, 30);
+            lp.rightMargin = Ui.dp(this, 30);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { selectRankPeriod(idx); }
+            });
+            rankRow.addView(t);
+            rankTabViews.add(t);
+        }
+        rankRow.setVisibility(View.GONE);
+        page.addView(rankRow);
+
+        // 三个列表叠加
+        discStack = new LinearLayout(this);
+        discStack.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            ComicAdapter ad = new ComicAdapter(this);
+            ListView lv = new ListView(this);
+            lv.setDivider(null);
+            lv.setDividerHeight(Ui.dp(this, 1));
+            TextView foot = Ui.text(this, "加载中…", 12, Ui.TEXT2, false);
+            foot.setGravity(Gravity.CENTER);
+            foot.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 18));
+            lv.addFooterView(foot, null, false);
+            discAdapters[i] = ad;
+            discLists[i] = lv;
+            discFoot[i] = foot;
+            lv.setAdapter(ad);
+            lv.setBackgroundColor(Ui.BG);
+            lv.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+                public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                    if (pos < discAdapters[idx].items.size())
+                        openDetail(discAdapters[idx].items.get(pos));
+                }
+            });
+            lv.setOnScrollListener(new AbsListView.OnScrollListener() {
+                public void onScrollStateChanged(AbsListView v, int s) { }
+                public void onScroll(AbsListView v, int first, int visible, int total) {
+                    if (visible + first >= total - 2 && !discLoading[idx]
+                            && discAdapters[idx] != null && discAdapters[idx].getCount() > 0)
+                        loadDisc(idx, false);
+                }
+            });
+            discStack.addView(lv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        page.addView(discStack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        selectChannel("male");
+        selectRankPeriod(0);
+        selectDiscTab(0);
+        return page;
+    }
+
+    private void selectDiscTab(int idx) {
+        discTab = idx;
+        for (int i = 0; i < discTabViews.size(); i++) {
+            boolean on = i == idx;
+            TextView t = discTabViews.get(i);
+            t.setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            t.setTypeface(null, on ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            t.setBackground(on ? Ui.round(Color.parseColor("#EEE9FF"), 14, this) : null);
+        }
+        if (rankRow != null) rankRow.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        if (channelRow != null) channelRow.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < discLists.length; i++) {
+            if (discLists[i] != null) discLists[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+        }
+        if (discAdapters[idx] != null) discAdapters[idx].showRank = (idx == 2);
+        if (discAdapters[idx] != null && discAdapters[idx].getCount() == 0) loadDisc(idx, true);
+    }
+
+    private void selectChannel(String ch) {
+        rankChannel = ch;
+        String[] CHV = {"male", "female"};
+        for (int i = 0; i < channelTabViews.size(); i++) {
+            boolean on = CHV[i].equals(ch);
+            TextView t = channelTabViews.get(i);
+            t.setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            t.setTypeface(null, on ? android.graphics.Typeface.BOLD
+                    : android.graphics.Typeface.NORMAL);
+            t.setBackground(on ? Ui.round(Color.parseColor("#EEE9FF"), 12, this) : null);
+        }
+        if (discTab == 2) loadDisc(2, true);
+    }
+
+    private void selectRankPeriod(int idx) {
+        rankPeriod = idx;
+        for (int i = 0; i < rankTabViews.size(); i++) {
+            boolean on = i == idx;
+            TextView t = rankTabViews.get(i);
+            t.setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            t.setTypeface(null, on ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            t.setBackground(on ? Ui.round(Color.parseColor("#EEE9FF"), 10, this) : null);
+        }
+        if (discTab == 2) loadDisc(2, true);
+    }
+
+    private void loadDisc(final int tab, final boolean reset) {
+        if (discLoading[tab]) return;
+        if (discFoot[tab] == null || discAdapters[tab] == null) return;
+        if (tab == 2) { loadRank(reset); return; }
+        if (tab == 2) { loadRank(reset); return; }
+        discLoading[tab] = true;
+        if (reset) {
+            discOffset[tab] = 0;
+            discFoot[tab].setText("加载中…");
+            discData[tab].clear();
+            discAdapters[tab].setData(new ArrayList<Api.Comic>(), false);
+        } else {
+            discFoot[tab].setText("加载更多…");
+        }
+        final int off = reset ? 0 : discOffset[tab];
+        net.execute(new Runnable() {
+            public void run() {
+                try {
+                    Api api = Prefs.getApi(MainActivity.this);
+                    List<Api.Comic> list;
+                    if (tab == 0) list = api.latest(off);
+                    else if (tab == 1) list = api.recs(off);
+                    else list = api.ranks(rankChannel,
+                                new String[]{"day", "week", "month"}[rankPeriod], off);
+                    discOffset[tab] = off + list.size();
+                    final List<Api.Comic> fl = list;
+                    ui.post(new Runnable() {
+                        public void run() {
+                            discAdapters[tab].setData(fl, off > 0);
+                            discFoot[tab].setText(fl.isEmpty() ? "没有更多了" : "");
+                            discLoading[tab] = false;
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        public void run() {
+                            discFoot[tab].setText("加载失败：" + e.getMessage());
+                            discLoading[tab] = false;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // ---------------- 排行榜（API → 网页） ----------------
+
+    private void loadRank(final boolean reset) {
+        final int tab = 2;
+        final String ch = rankChannel;
+        final String dt = new String[]{"day", "week", "month"}[rankPeriod];
+        discLoading[tab] = true;
+        if (reset) {
+            discOffset[tab] = 0;
+            discFoot[tab].setText("加载中…");
+            discData[tab].clear();
+            discAdapters[tab].setData(new ArrayList<Api.Comic>(), false);
+        }
+        rankHostIdx = 0;
+        net.execute(new Runnable() {
+            public void run() {
+                List<Api.Comic> items = new ArrayList<>();
+                String err = null;
+                try {
+                    items = Prefs.getApi(MainActivity.this).ranks(ch, dt, 0);
+                } catch (Exception e) {
+                    err = e.getMessage();
+                }
+                if (!items.isEmpty()) {
+                    final List<Api.Comic> f = items;
+                    ui.post(new Runnable() {
+                        public void run() { applyRank(f); }
+                    });
+                    return;
+                }
+                final String ferr = err;
+                ui.post(new Runnable() {
+                    public void run() { loadRankViaWebView(ch, dt, ferr); }
+                });
+            }
+        });
+    }
+
+    private void applyRank(List<Api.Comic> items) {
+        discAdapters[2].setData(items, false);
+        discData[2].clear();
+        discData[2].addAll(items);
+        discFoot[2].setText(items.isEmpty() ? "没有更多了" : "");
+        discLoading[2] = false;
+    }
+
+    /** 用隐藏 WebView（Chrome TLS 指纹）抓取排行榜页面 */
+    private void loadRankViaWebView(final String ch, final String dt, final String apiErr) {
+        try {
+            // 首次进入时重置镜像索引（由 loadRank 置 0）
+            if (rankWebView == null) {
+                rankWebView = new android.webkit.WebView(this);
+                rankWebView.getSettings().setJavaScriptEnabled(true);
+                rankWebView.getSettings().setDomStorageEnabled(true);
+                rankWebView.getSettings().setUserAgentString(
+                        "Mozilla/5.0 (Linux; Android 15; Pixel) AppleWebKit/537.36 "
+                                + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+                rankWebView.setVisibility(View.INVISIBLE);
+                ViewGroup parent = (ViewGroup) content.getParent();
+                parent.addView(rankWebView, 0, 0);
+            }
+            final boolean[] finished = {false};
+            final Runnable timeout = new Runnable() {
+                public void run() {
+                    if (finished[0]) return;
+                    finished[0] = true;
+                    discFoot[2].setText("排行榜加载失败：" + (apiErr == null ? "网络不可用" : apiErr));
+                    discLoading[2] = false;
+                }
+            };
+            ui.removeCallbacks(timeout);
+            ui.postDelayed(timeout, 20000);
+            rankWebView.setWebViewClient(new android.webkit.WebViewClient() {
+                @Override
+                public void onPageFinished(android.webkit.WebView v, String url) {
+                    if (finished[0]) return;
+                    v.evaluateJavascript("(function(){return document.documentElement.outerHTML;})()",
+                            new android.webkit.ValueCallback<String>() {
+                                public void onReceiveValue(String value) {
+                                    if (finished[0]) return;
+                                    finished[0] = true;
+                                    ui.removeCallbacks(timeout);
+                                    String html = null;
+                                    try {
+                                        Object o = new org.json.JSONTokener(value).nextValue();
+                                        html = String.valueOf(o);
+                                    } catch (Exception ignored) {
+                                    }
+                                    final List<Api.Comic> items = Api.parseRankHtml(html);
+                                    ui.post(new Runnable() {
+                                        public void run() {
+                                            if (items.isEmpty()) {
+                                                discFoot[2].setText("排行榜加载失败："
+                                                        + (apiErr == null ? "网页解析为空" : apiErr));
+                                                discLoading[2] = false;
+                                            } else {
+                                                applyRank(items);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                }
+
+                @Override
+                public void onReceivedError(android.webkit.WebView v, int code, String desc, String failingUrl) {
+                    if (finished[0]) return;
+                    finished[0] = true;
+                    ui.removeCallbacks(timeout);
+                    // 换下一个镜像重试
+                    if (++rankHostIdx < Api.RANK_HOSTS.length) {
+                        loadRankViaWebView(ch, dt, apiErr);
+                    } else {
+                        discFoot[2].setText("排行榜加载失败：" + desc);
+                        discLoading[2] = false;
+                    }
+                }
+            });
+            rankWebView.loadUrl(Api.rankUrl(Api.RANK_HOSTS[rankHostIdx % Api.RANK_HOSTS.length], ch, dt));
+        } catch (Throwable t) {
+            discFoot[2].setText("排行榜加载失败：" + t.getMessage());
+            discLoading[2] = false;
+        }
+    }
+
+    // ---------------- 搜索 ----------------
+
+    private View buildSearch() {
+        LinearLayout page = Ui.vertical(this);
+
+        LinearLayout head = Ui.horizontal(this);
+        head.setBackgroundColor(Ui.CARD);
+        head.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
+        searchInput = new EditText(this);
+        searchInput.setHint("搜索漫画名 / 作者");
+        searchInput.setTextSize(14);
+        searchInput.setTextColor(Ui.TEXT);
+        searchInput.setHintTextColor(Ui.TEXT2);
+        searchInput.setSingleLine(true);
+        searchInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        searchInput.setBackgroundResource(R.drawable.search_bg);
+        searchInput.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
+        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent e) {
+                doSearch(true);
+                return true;
+            }
+        });
+        head.addView(searchInput, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btn = new Button(this);
+        btn.setText("搜索");
+        btn.setTextSize(13);
+        btn.setAllCaps(false);
+        btn.setTextColor(Color.WHITE);
+        btn.setBackgroundResource(R.drawable.btn_primary);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 72), Ui.dp(this, 38));
+        blp.leftMargin = Ui.dp(this, 10);
+        btn.setLayoutParams(blp);
+        btn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { doSearch(true); }
+        });
+        head.addView(btn);
+        page.addView(head);
+
+        searchAdapter = new ComicAdapter(this);
+        searchList = new ListView(this);
+        searchList.setDivider(null);
+        searchList.setDividerHeight(Ui.dp(this, 1));
+        searchFoot = Ui.text(this, "输入关键词开始搜索", 13, Ui.TEXT2, false);
+        searchFoot.setGravity(Gravity.CENTER);
+        searchFoot.setPadding(0, Ui.dp(this, 40), 0, 0);
+        searchList.addFooterView(searchFoot, null, false);
+        searchList.setAdapter(searchAdapter);
+        searchList.setBackgroundColor(Ui.BG);
+        searchList.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                if (pos < searchAdapter.items.size()) openDetail(searchAdapter.items.get(pos));
+            }
+        });
+        searchList.setOnScrollListener(new AbsListView.OnScrollListener() {
+            public void onScrollStateChanged(AbsListView v, int s) { }
+            public void onScroll(AbsListView v, int first, int visible, int total) {
+                if (visible + first >= total - 2 && !searchLoading && !searchWord.isEmpty())
+                    doSearch(false);
+            }
+        });
+        page.addView(searchList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return page;
+    }
+
+    private void doSearch(final boolean reset) {
+        String kw = searchInput.getText().toString().trim();
+        if (kw.isEmpty()) {
+            Toast.makeText(this, "请输入关键词", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (searchLoading) return;
+        View f = getCurrentFocus();
+        if (f != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(f.getWindowToken(), 0);
+        }
+        if (reset || !kw.equals(searchWord)) { searchWord = kw; searchOffset = 0; }
+        searchLoading = true;
+        searchFoot.setText("搜索中…");
+        final int off = reset ? 0 : searchOffset;
+        net.execute(new Runnable() {
+            public void run() {
+                try {
+                    Api api = Prefs.getApi(MainActivity.this);
+                    final List<Api.Comic> list = api.search(searchWord, off);
+                    searchOffset = off + list.size();
+                    ui.post(new Runnable() {
+                        public void run() {
+                            searchAdapter.setData(list, off > 0);
+                            searchFoot.setText(searchAdapter.items.isEmpty() ? "没有找到相关漫画" : "");
+                            searchLoading = false;
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        public void run() {
+                            searchFoot.setText("搜索失败：" + e.getMessage());
+                            searchLoading = false;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // ---------------- 下载（可视化） ----------------
+
+    private View buildDownloads() {
+        LinearLayout page = Ui.vertical(this);
+
+        LinearLayout head = Ui.horizontal(this);
+        head.setBackgroundColor(Ui.CARD);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
+        head.addView(Ui.text(this, "下载队列", 17, Ui.TEXT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView clear = Ui.text(this, "清空已完成", 12.5f, Ui.PRIMARY, true);
+        clear.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        clear.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        clear.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Downloader d = Downloader.get(MainActivity.this);
+                List<Downloader.Task> rm = new ArrayList<>();
+                for (Downloader.Task t : d.queue) {
+                    if ("已完成".equals(t.state)) rm.add(t);
+                }
+                d.queue.removeAll(rm);
+                refreshDownloadPage();
+            }
+        });
+        head.addView(clear);
+        page.addView(head);
+
+        dlSummary = Ui.text(this, "", 11.5f, Ui.TEXT2, false);
+        dlSummary.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        dlSummary.setBackgroundColor(Ui.CARD);
+        page.addView(dlSummary);
+
+        dlAdapter = new DownloadAdapter();
+        dlList = new ListView(this);
+        dlList.setDivider(null);
+        dlList.setDividerHeight(Ui.dp(this, 1));
+        dlEmpty = Ui.text(this, "还没有下载任务\n在漫画详情页点「下载全部」或章节菜单里的「下载此章」",
+                13, Ui.TEXT2, false);
+        dlEmpty.setGravity(Gravity.CENTER);
+        dlEmpty.setPadding(0, Ui.dp(this, 40), 0, 0);
+        dlList.addFooterView(dlEmpty, null, false);
+        dlList.setAdapter(dlAdapter);
+        dlList.setBackgroundColor(Ui.BG);
+        page.addView(dlList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return page;
+    }
+
+    private void refreshDownloadPage() {
+        if (dlAdapter == null) return;
+        Downloader d = Downloader.get(this);
+        dlAdapter.notifyDataSetChanged();
+        int done = 0, running = 0;
+        long percentSum = 0;
+        for (Downloader.Task t : d.queue) {
+            if ("已完成".equals(t.state)) done++;
+            else if (!"出错".equals(t.state) && !"无内容".equals(t.state)) running++;
+            if (t.total > 0) percentSum += (long) t.done * 100 / t.total;
+        }
+        int overall = d.queue.isEmpty() ? 0 : (int) (percentSum / d.queue.size());
+        dlSummary.setText(d.queue.isEmpty() ? "暂无任务"
+                : String.format("共 %d 任务 · 进行中 %d · 已完成 %d · 总体 %d%%",
+                d.queue.size(), running, done, overall));
+        dlEmpty.setText(d.queue.isEmpty()
+                ? "还没有下载任务\n在漫画详情页点「下载全部」或章节菜单里的「下载此章」" : "");
+    }
+
+    @Override
+    public void onProgress(Downloader.Task t) {
+        if (dlAdapter != null && curTab == 2) {
+            dlAdapter.notifyDataSetChanged();
+            if (dlSummary != null) {
+                Downloader d = Downloader.get(this);
+                int done = 0, running = 0;
+                long percentSum = 0;
+                for (Downloader.Task x : d.queue) {
+                    if ("已完成".equals(x.state)) done++;
+                    else if (!"出错".equals(x.state) && !"无内容".equals(x.state)) running++;
+                    if (x.total > 0) percentSum += (long) x.done * 100 / x.total;
+                }
+                int overall = d.queue.isEmpty() ? 0 : (int) (percentSum / d.queue.size());
+                dlSummary.setText(d.queue.isEmpty() ? "暂无任务"
+                        : String.format("共 %d 任务 · 进行中 %d · 已完成 %d · 总体 %d%%",
+                        d.queue.size(), running, done, overall));
+            }
+        }
+    }
+
+    @Override
+    public void onQueueChanged() {
+        ui.post(new Runnable() {
+            public void run() {
+                if (curTab == 2) refreshDownloadPage();
+            }
+        });
+    }
+
+    class DownloadAdapter extends BaseAdapter {
+        public int getCount() { return Downloader.get(MainActivity.this).queue.size(); }
+        public Object getItem(int i) { return Downloader.get(MainActivity.this).queue.get(i); }
+        public long getItemId(int i) { return i; }
+
+        public View getView(int pos, View cv, ViewGroup parent) {
+            LinearLayout row;
+            if (cv == null) {
+                row = Ui.vertical(MainActivity.this);
+                row.setPadding(Ui.dp(MainActivity.this, 16), Ui.dp(MainActivity.this, 11),
+                        Ui.dp(MainActivity.this, 16), Ui.dp(MainActivity.this, 11));
+                row.setBackgroundColor(Ui.CARD);
+                LinearLayout line1 = Ui.horizontal(MainActivity.this);
+                TextView name = Ui.text(MainActivity.this, "", 14, Ui.TEXT, false);
+                name.setTag("n");
+                TextView st = Ui.text(MainActivity.this, "", 11.5f, Ui.TEXT2, false);
+                st.setTag("s");
+                line1.addView(name, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                line1.addView(st);
+                ProgressBar pb = new ProgressBar(MainActivity.this, null,
+                        android.R.attr.progressBarStyleHorizontal);
+                pb.setMax(100);
+                pb.setProgressDrawable(getResources().getDrawable(R.drawable.progress_bar));
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(MainActivity.this, 5));
+                plp.topMargin = Ui.dp(MainActivity.this, 7);
+                pb.setTag("p");
+                row.addView(line1);
+                row.addView(pb, plp);
+                cv = row;
+            }
+            Downloader.Task t = Downloader.get(MainActivity.this).queue.get(pos);
+            ((TextView) cv.findViewWithTag("n")).setText(t.chapterName);
+            TextView st = cv.findViewWithTag("s");
+            st.setText(t.state + (t.total > 0 ? "  " + t.done + "/" + t.total : ""));
+            if ("已完成".equals(t.state)) st.setTextColor(Ui.SUCCESS);
+            else if ("出错".equals(t.state) || "无内容".equals(t.state)) st.setTextColor(Ui.WARNING);
+            else st.setTextColor(Ui.TEXT2);
+            ProgressBar pb = (ProgressBar) cv.findViewWithTag("p");
+            pb.setProgress(t.total > 0 ? (int) ((long) t.done * 100 / t.total) : 0);
+            return cv;
+        }
+    }
+
+    // ---------------- 书架（封面墙） ----------------
+
+    private View buildLibrary() {
+        LinearLayout page = Ui.vertical(this);
+
+        LinearLayout head = Ui.horizontal(this);
+        head.setBackgroundColor(Ui.CARD);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
+        head.addView(Ui.text(this, "书架（已下载）", 17, Ui.TEXT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView refresh = Ui.text(this, "⟳ 刷新", 12.5f, Ui.PRIMARY, true);
+        refresh.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        refresh.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        refresh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { loadLibrary(); }
+        });
+        head.addView(refresh);
+        page.addView(head);
+
+        libAdapter = new GridAdapter();
+        libList = new ListView(this);
+        libList.setDivider(null);
+        libList.setDividerHeight(0);
+        libEmpty = Ui.text(this, "还没有下载的漫画\n去「发现」里挑一本吧", 13, Ui.TEXT2, false);
+        libEmpty.setGravity(Gravity.CENTER);
+        libEmpty.setPadding(0, Ui.dp(this, 40), 0, 0);
+        libList.addFooterView(libEmpty, null, false);
+        libList.setAdapter(libAdapter);
+        libList.setBackgroundColor(Ui.BG);
+        libList.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                int idx = libAdapter.comicIndexAt(pos);
+                if (idx >= 0 && idx < libItems.size()) openLocalDetail(libItems.get(idx));
+            }
+        });
+        page.addView(libList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return page;
+    }
+
+    /** 两列封面墙 */
+    class GridAdapter extends BaseAdapter {
+        public int getCount() { return (libItems.size() + 1) / 2; }
+        public Object getItem(int i) { return libItems.get(i * 2); }
+        public long getItemId(int i) { return i; }
+
+        int comicIndexAt(int row) {
+            int idx = row * 2;
+            return idx < libItems.size() ? idx : -1;
+        }
+
+        public View getView(int row, View cv, ViewGroup parent) {
+            // 书架数据量小，直接重建行，避免复用导致的 tag/子视图错乱
+            LinearLayout line = Ui.horizontal(MainActivity.this);
+            line.setPadding(Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 6),
+                    Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 6));
+            line.setBackgroundColor(Ui.BG);
+            for (int k = 0; k < 2; k++) {
+                View card = buildCard();
+                line.addView(card, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                int idx = row * 2 + k;
+                if (idx < libItems.size()) {
+                    bindCard(card, libItems.get(idx));
+                    card.setVisibility(View.VISIBLE);
+                } else {
+                    card.setVisibility(View.INVISIBLE);
+                }
+            }
+            return line;
+        }
+
+        private View buildCard() {
+            LinearLayout card = Ui.vertical(MainActivity.this);
+            card.setPadding(Ui.dp(MainActivity.this, 6), Ui.dp(MainActivity.this, 6),
+                    Ui.dp(MainActivity.this, 6), Ui.dp(MainActivity.this, 6));
+            card.setBackground(Ui.round(Ui.CARD, 12, MainActivity.this));
+
+            ImageView cover = new ImageView(MainActivity.this);
+            cover.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(MainActivity.this, 190)));
+            cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            cover.setBackgroundResource(R.drawable.cover_bg);
+            cover.setTag("c");
+
+            TextView name = Ui.text(MainActivity.this, "", 12.5f, Ui.TEXT, true);
+            name.setMaxLines(2);
+            name.setPadding(0, Ui.dp(MainActivity.this, 6), 0, 0);
+            name.setTag("n");
+
+            TextView sub = Ui.text(MainActivity.this, "", 10.5f, Ui.TEXT2, false);
+            sub.setPadding(0, Ui.dp(MainActivity.this, 2), 0, 0);
+            sub.setTag("s");
+
+            card.addView(cover);
+            card.addView(name);
+            card.addView(sub);
+            return card;
+        }
+
+        private void bindCard(View card, LocalItem it) {
+            ImageView cover = (ImageView) card.findViewWithTag("c");
+            TextView name = (TextView) card.findViewWithTag("n");
+            TextView sub = (TextView) card.findViewWithTag("s");
+            if (cover == null || name == null || sub == null) return;
+            name.setText(it.comic);
+            if (it.lastChapter != null && !it.lastChapter.isEmpty()) {
+                sub.setText(String.format("继续：%s %d/%d", it.lastChapter,
+                        it.lastPage + 1, Math.max(it.lastTotal, it.lastPage + 1)));
+                sub.setTextColor(Ui.PRIMARY);
+            } else {
+                sub.setText(it.chapters.size() + " 章 · " + it.imageCount + " 张");
+                sub.setTextColor(Ui.TEXT2);
+            }
+            cover.setImageDrawable(null);
+            if (it.coverFile != null) ImgLoader.load("file:" + it.coverFile, cover);
+        }
+    }
+
+    private void loadLibrary() {
+        if (libAdapter == null) return;
+        libEmpty.setText("扫描中…");
+        net.execute(new Runnable() {
+            public void run() {
+                final List<LocalItem> items = new ArrayList<>();
+                File root = Downloader.rootDir(MainActivity.this);
+                File[] comics = root.listFiles();
+                if (comics != null) {
+                    Arrays.sort(comics);
+                    for (File c : comics) {
+                        if (!c.isDirectory()) continue;
+                        LocalItem it = new LocalItem();
+                        it.comic = c.getName();
+                        File[] chs = c.listFiles();
+                        if (chs == null) continue;
+                        Arrays.sort(chs);
+                        for (File ch : chs) {
+                            if (!ch.isDirectory()) continue;
+                            File[] imgs = ch.listFiles();
+                            int n = 0;
+                            String first = null;
+                            if (imgs != null) {
+                                Arrays.sort(imgs);
+                                for (File f : imgs) {
+                                    String lf = f.getName().toLowerCase();
+                                    if (lf.endsWith(".jpg") || lf.endsWith(".jpeg")
+                                            || lf.endsWith(".png") || lf.endsWith(".webp")) {
+                                        n++;
+                                        if (first == null) first = f.getAbsolutePath();
+                                    }
+                                }
+                            }
+                            if (n > 0) {
+                                it.chapters.add(ch.getName());
+                                it.imageCount += n;
+                                if (it.coverFile == null) it.coverFile = first;
+                            }
+                        }
+                        if (!it.chapters.isEmpty()) {
+                            String last = Prefs.lastChapter(MainActivity.this, it.comic);
+                            if (!last.isEmpty() && it.chapters.contains(last)) {
+                                it.lastChapter = last;
+                                it.lastPage = Prefs.progressPage(MainActivity.this, it.comic, last);
+                                it.lastTotal = Prefs.progressTotal(MainActivity.this, it.comic, last);
+                            }
+                            items.add(it);
+                        }
+                    }
+                }
+                ui.post(new Runnable() {
+                    public void run() {
+                        libItems.clear();
+                        libItems.addAll(items);
+                        libAdapter.notifyDataSetChanged();
+                        libEmpty.setText(items.isEmpty()
+                                ? "还没有下载的漫画\n去「发现」里挑一本吧" : "");
+                    }
+                });
+            }
+        });
+    }
+
+    // ---------------- 设置 ----------------
+
+    private View buildSettings() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout page = Ui.vertical(this);
+        page.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 24));
+        sv.addView(page);
+
+        page.addView(Ui.text(this, "设置", 19, Ui.TEXT, true));
+        page.addView(Ui.space(this, 12));
+
+        // ---- API 管理 ----
+        LinearLayout apiCard = Ui.vertical(this);
+        apiCard.setBackground(Ui.round(Ui.CARD, 14, this));
+        apiCard.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+
+        LinearLayout apiHead = Ui.horizontal(this);
+        apiHead.setGravity(Gravity.CENTER_VERTICAL);
+        apiHead.addView(Ui.text(this, "API 域名", 15, Ui.TEXT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView addBtn = Ui.text(this, "+ 添加", 12.5f, Ui.PRIMARY, true);
+        addBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        addBtn.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        addBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showAddApiDialog(); }
+        });
+        apiHead.addView(addBtn);
+        apiCard.addView(apiHead);
+
+        LinearLayout apiRow = Ui.horizontal(this);
+        apiRow.setGravity(Gravity.CENTER_VERTICAL);
+        apiRow.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 6));
+
+        final List<Api.Host> hosts = Prefs.allHosts(this);
+        final Spinner sp = new Spinner(this);
+        final List<String> names = new ArrayList<>();
+        for (Api.Host h : hosts) names.add(h.name);
+        sp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+        for (int i = 0; i < hosts.size(); i++) {
+            if (hosts.get(i).name.equals(Prefs.hostName(this))) { sp.setSelection(i); break; }
+        }
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int i, long id) {
+                if (i >= 0 && i < hosts.size()) {
+                    Api.Host h = hosts.get(i);
+                    Prefs.setHost(MainActivity.this, h.name, h.url);
+                }
+            }
+            public void onNothingSelected(AdapterView<?> p) { }
+        });
+        apiRow.addView(sp, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView delBtn = Ui.text(this, "删除", 12.5f, Color.parseColor("#C62828"), true);
+        delBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        delBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Api.Host cur = hosts.get(sp.getSelectedItemPosition());
+                if (cur.builtin) {
+                    Toast.makeText(MainActivity.this, "内置域名不可删除", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                Prefs.removeCustomHost(MainActivity.this, cur.name);
+                pages.set(4, buildSettings());
+                content.removeAllViews();
+                content.addView(pages.get(4));
+                Toast.makeText(MainActivity.this, "已删除 " + cur.name, Toast.LENGTH_SHORT).show();
+            }
+        });
+        apiRow.addView(delBtn);
+
+        TextView testBtn = Ui.text(this, "⚡ 测速", 12.5f, Color.WHITE, true);
+        testBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        testBtn.setBackground(Ui.round(Ui.PRIMARY, 16, this));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = Ui.dp(this, 8);
+        testBtn.setLayoutParams(tlp);
+        testBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, SpeedTestActivity.class));
+            }
+        });
+        apiRow.addView(testBtn);
+        apiCard.addView(apiRow);
+        page.addView(apiCard);
+
+        page.addView(Ui.space(this, 14));
+
+        // ---- 其它设置 ----
+        LinearLayout card = Ui.vertical(this);
+        card.setBackground(Ui.round(Ui.CARD, 14, this));
+        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+
+        LinearLayout row2 = Ui.horizontal(this);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        row2.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        row2.addView(Ui.text(this, "高清画质（h1500x）", 14, Ui.TEXT, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch sw = new Switch(this);
+        sw.setChecked(Prefs.highQuality(this));
+        sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean v) {
+                Prefs.setHighQuality(MainActivity.this, v);
+            }
+        });
+        row2.addView(sw);
+        card.addView(row2);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        LinearLayout row3 = Ui.vertical(this);
+        row3.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
+        row3.addView(Ui.text(this, "下载目录", 14, Ui.TEXT, false));
+        TextView path = Ui.text(this, Downloader.rootDir(this).getAbsolutePath(), 11, Ui.TEXT2, false);
+        path.setPadding(0, Ui.dp(this, 4), 0, 0);
+        row3.addView(path);
+        card.addView(row3);
+        page.addView(card);
+
+        page.addView(Ui.space(this, 16));
+
+        Button clearCache = new Button(this);
+        clearCache.setText("清空图片缓存");
+        clearCache.setAllCaps(false);
+        clearCache.setTextSize(14);
+        clearCache.setTextColor(Ui.PRIMARY);
+        clearCache.setBackgroundResource(R.drawable.btn_ghost);
+        page.addView(clearCache, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        clearCache.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                new Thread(new Runnable() {
+                    public void run() {
+                        deleteRec(new File(getCacheDir(), "img"));
+                        ui.post(new Runnable() {
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "缓存已清空", Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+
+        page.addView(Ui.space(this, 20));
+        TextView about = Ui.text(this,
+                "拷贝漫画 Android v1.1\n"
+                        + "发现（最新/推荐/排行榜）· 搜索 · 下载管理 · 书架封面墙 · 阅读器 · API 测速\n"
+                        + "数据仅保存在本机，仅供个人学习研究使用。",
+                11, Ui.TEXT2, false);
+        about.setLineSpacing(Ui.dp(this, 3), 1f);
+        page.addView(about);
+        return sv;
+    }
+
+    private void showAddApiDialog() {
+        LinearLayout box = Ui.vertical(this);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
+
+        final EditText nameEt = new EditText(this);
+        nameEt.setHint("名称，如 my.api.com");
+        nameEt.setTextSize(14);
+        nameEt.setSingleLine(true);
+        final EditText urlEt = new EditText(this);
+        urlEt.setHint("地址，如 https://my.api.com/api/v3");
+        urlEt.setTextSize(13);
+        urlEt.setSingleLine(true);
+
+        box.addView(Ui.text(this, "名称", 12, Ui.TEXT2, false));
+        box.addView(nameEt);
+        box.addView(Ui.text(this, "接口地址（含 /api/v3）", 12, Ui.TEXT2, false));
+        box.addView(urlEt);
+
+        new AlertDialog.Builder(this)
+                .setTitle("添加自定义 API")
+                .setView(box)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String n = nameEt.getText().toString().trim();
+                        String u = urlEt.getText().toString().trim();
+                        if (n.isEmpty() || u.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "名称和地址都要填", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        if (!u.startsWith("http")) u = "https://" + u;
+                        if (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+                        if (!u.contains("/api/v3")) u = u + "/api/v3";
+                        Prefs.addCustomHost(MainActivity.this, n, u);
+                        Prefs.setHost(MainActivity.this, n, u);
+                        pages.set(4, buildSettings());
+                        content.removeAllViews();
+                        content.addView(pages.get(4));
+                        Toast.makeText(MainActivity.this, "已添加并切换：" + n, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void deleteRec(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] fs = f.listFiles();
+            if (fs != null) for (File c : fs) deleteRec(c);
+        }
+        f.delete();
+    }
+
+    // ---------------- 跳转 ----------------
+
+    private void openDetail(Api.Comic c) {
+        Intent i = new Intent(this, ComicDetailActivity.class);
+        i.putExtra("name", c.name);
+        i.putExtra("pw", c.pathWord);
+        i.putExtra("cover", c.cover);
+        i.putExtra("author", c.author);
+        i.putExtra("status", c.status);
+        i.putExtra("brief", c.brief);
+        startActivity(i);
+    }
+
+    private void openLocalDetail(final LocalItem it) {
+        final String[] chs = it.chapters.toArray(new String[0]);
+        String[] labels = new String[chs.length];
+        for (int i = 0; i < chs.length; i++) {
+            String mark = "";
+            if (chs[i].equals(it.lastChapter) && it.lastTotal > 0)
+                mark = String.format("  ▶ %d/%d", it.lastPage + 1, it.lastTotal);
+            else if (Prefs.chapterFinished(this, it.comic, chs[i])) mark = "  ✓";
+            labels[i] = chs[i] + mark;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(it.comic)
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        Intent i = new Intent(MainActivity.this, ReaderActivity.class);
+                        i.putExtra("local_dir", new File(new File(Downloader.rootDir(MainActivity.this),
+                                Downloader.safe(it.comic)), Downloader.safe(chs[which])).getAbsolutePath());
+                        i.putExtra("comic_name", it.comic);
+                        i.putExtra("chapter_name", chs[which]);
+                        startActivity(i);
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (curTab == 3) loadLibrary();
+        if (curTab == 2) refreshDownloadPage();
+    }
+}

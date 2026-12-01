@@ -1445,10 +1445,88 @@ class API:
         return self.get("/recs", params={
             "pos": "3200102", "limit": PAGE_SIZE, "offset": off})
     
-    def ranks(self, dt="day", off=0):
-        return self.get("/ranks", params={
+    # ---- 排行榜（男频/女频）----
+    _RANK_BLOCK_RE = re.compile(r'<li class="col-4">(.*?)</li>', re.S)
+    _RANK_PW_RE = re.compile(r'<a href="/comic/([A-Za-z0-9]+)"')
+    _RANK_NAME_RE = re.compile(r'<p class="threeLines" title="([^"]*)"')
+    _RANK_COVER_RE = re.compile(r'data-src="([^"]+)"')
+    _RANK_AUTHOR_RE = re.compile(r'作者：\s*<a href="/author/[^"]*"[^>]*>([^<]*)</a>')
+    _RANK_HOT_RE = re.compile(r'flameIcon[^>]*></span>\s*([0-9.]+[WM]?)')
+
+    RANK_HOSTS = ("https://www.copy20.com", "https://copy20.com",
+                  "https://www.2026copy.com", "https://www.copy4000.com")
+
+    def ranks_html(self, channel="male", table="day"):
+        """从网页排行榜抓取（API 限流/不区分频道时回退）。
+        与网页一致：/rank?type=male|female&table=day|week|month；多镜像轮询。"""
+        if not _HAS_CURL:
+            return []
+        html = ""
+        for host in self.RANK_HOSTS:
+            url = f"{host}/rank?type={channel}&table={table}"
+            try:
+                cmd = [_CURL_EXE, "-s", "-L", "--max-time", "15",
+                       "-H", f"User-Agent: {UA}", "-H", "Accept: text/html", url]
+                html = subprocess.run(cmd, capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=20,
+                                      creationflags=subprocess.CREATE_NO_WINDOW).stdout
+            except Exception:
+                html = ""
+            if html and 'class="col-4"' in html:
+                break
+        if not html or 'class="col-4"' not in html:
+            return []
+        items = []
+        for block in self._RANK_BLOCK_RE.findall(html):
+            m_pw = self._RANK_PW_RE.search(block)
+            m_nm = self._RANK_NAME_RE.search(block)
+            if not (m_pw and m_nm):
+                continue
+            cover = ""
+            m_cv = self._RANK_COVER_RE.search(block)
+            if m_cv:
+                cover = m_cv.group(1)
+            author = ""
+            m_au = self._RANK_AUTHOR_RE.search(block)
+            if m_au:
+                author = m_au.group(1).strip()
+            hot = 0
+            m_ht = self._RANK_HOT_RE.search(block)
+            if m_ht:
+                hv = m_ht.group(1)
+                try:
+                    if hv.endswith("W"):
+                        hot = int(float(hv[:-1]) * 10000)
+                    elif hv.endswith("M"):
+                        hot = int(float(hv[:-1]) * 1000000)
+                    else:
+                        hot = int(float(hv))
+                except Exception:
+                    hot = 0
+            items.append({"name": m_nm.group(1).strip(), "path_word": m_pw.group(1),
+                          "cover": cover,
+                          "author": [{"name": author}] if author else [],
+                          "popular": hot, "_rank_source": "web"})
+        return items
+
+    def ranks(self, dt="day", off=0, channel="male"):
+        """排行榜：channel=male/female，dt=day/week/month。
+        优先 API（type=频道），失败或为空 → 网页回退。"""
+        ch = "female" if str(channel).lower() in ("female", "f", "2", "女", "女频") else "male"
+        if off == 0:
+            try:
+                r = self._fallback_get("/ranks", params={
+                    "date_type": dt, "limit": PAGE_SIZE, "offset": 0,
+                    "_update": "true", "type": ch})
+                lst = (r or {}).get("list") or []
+                if lst:
+                    return r
+            except Exception:
+                pass
+            return {"list": self.ranks_html(ch, dt), "total": 50, "offset": 0}
+        return self._fallback_get("/ranks", params={
             "date_type": dt, "limit": PAGE_SIZE, "offset": off,
-            "_update": "true", "type": "1"})
+            "_update": "true", "type": ch})
     
     def tags(self):
         return self.get("/h5/filterIndex/comic/tags", params={"type": "1"})
@@ -7098,12 +7176,41 @@ class App:
         # ---- ranks tab ----
         f3 = ttk.Frame(sub); sub.add(f3, text="排行榜")
         f3.columnconfigure(0, weight=1); f3.columnconfigure(1, weight=0)
-        f3.rowconfigure(0, weight=1)
+        f3.rowconfigure(1, weight=1)
+
+        # 频道（男频/女频）+ 周期（日/周/月）切换
+        bar3 = ttk.Frame(f3, padding=(2, 4, 2, 6))
+        bar3.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.rank_channel = tk.StringVar(value="male")
+        self.rank_period = tk.StringVar(value="day")
+        ttk.Label(bar3, text="频道：", foreground="#666").pack(side=tk.LEFT)
+        for txt, val in (("男频", "male"), ("女频", "female")):
+            tk.Radiobutton(bar3, text=txt, value=val, variable=self.rank_channel,
+                           indicatoron=0, width=6, padx=4, pady=2,
+                           bg="#FFFFFF", fg="#333333", selectcolor="#D9D3FF",
+                           activebackground="#EEE9FF", bd=1, relief="solid",
+                           command=lambda: self._load_ranks(0)).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Separator(bar3, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        ttk.Label(bar3, text="周期：", foreground="#666").pack(side=tk.LEFT)
+        for txt, val in (("日榜", "day"), ("周榜", "week"), ("月榜", "month")):
+            tk.Radiobutton(bar3, text=txt, value=val, variable=self.rank_period,
+                           indicatoron=0, width=6, padx=4, pady=2,
+                           bg="#FFFFFF", fg="#333333", selectcolor="#D9D3FF",
+                           activebackground="#EEE9FF", bd=1, relief="solid",
+                           command=lambda: self._load_ranks(0)).pack(side=tk.LEFT, padx=(0, 4))
+
         self.tree_ranks, c3 = self._make_tree(f3)
-        c3.grid(row=0, column=0, sticky="nsew")
+        c3.grid(row=1, column=0, sticky="nsew")
         self.tree_ranks.bind("<<TreeviewSelect>>", lambda e: self._show_preview(e, self.tree_ranks))
+        # 前三名配色
+        self.tree_ranks.tag_configure("rank1", foreground="#c89100",
+                                      font=("Microsoft YaHei UI", 10, "bold"))
+        self.tree_ranks.tag_configure("rank2", foreground="#7a8794",
+                                      font=("Microsoft YaHei UI", 10, "bold"))
+        self.tree_ranks.tag_configure("rank3", foreground="#a86b3c",
+                                      font=("Microsoft YaHei UI", 10, "bold"))
         self._preview_ranks = self._make_preview_panel(f3)
-        self._preview_ranks.grid(row=0, column=1, sticky="ns", padx=(8, 0))
+        self._preview_ranks.grid(row=1, column=1, sticky="ns", padx=(8, 0))
 
         # pager for discover pages
         pf = ttk.Frame(f)
@@ -7149,13 +7256,23 @@ class App:
         threading.Thread(target=w, daemon=True).start()
 
     def _load_ranks(self, offset=0):
-        self._status("正在加载排行榜...")
+        ch = self.rank_channel.get() if hasattr(self, "rank_channel") else "male"
+        pd = self.rank_period.get() if hasattr(self, "rank_period") else "day"
+        ch_cn = "男频" if ch == "male" else "女频"
+        pd_cn = {"day": "日榜", "week": "周榜", "month": "月榜"}.get(pd, pd)
+        self._status(f"正在加载 {ch_cn}·{pd_cn} ...")
         def w():
             try:
-                raw = self.api.ranks("day", offset).get("list", [])
+                raw = self.api.ranks(pd, offset, ch).get("list", [])
                 items = [r.get("comic", r) for r in raw]
-                self.root.after(0, lambda: self._populate(self.tree_ranks, items))
-                self.root.after(0, lambda: self._status(f"已加载 {len(items)} 条排行"))
+                def apply():
+                    self._populate(self.tree_ranks, items, start=offset + 1)
+                    kids = self.tree_ranks.get_children()
+                    for i, tag in enumerate(("rank1", "rank2", "rank3")):
+                        if offset == 0 and i < len(kids):
+                            self.tree_ranks.item(kids[i], tags=(tag,))
+                    self._status(f"{ch_cn}·{pd_cn}：已加载 {len(items)} 条")
+                self.root.after(0, apply)
             except Exception as e:
                 self.root.after(0, lambda e=e: self._status(f"加载失败: {e}"))
         threading.Thread(target=w, daemon=True).start()
