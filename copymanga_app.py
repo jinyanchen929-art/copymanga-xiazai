@@ -4403,6 +4403,9 @@ class MangaReader(tk.Toplevel):
         self._render()
         # 章节加载完成后立即启动全量预加载，确保翻页流畅
         self._preload_all_pages()
+        # 【v1.4】打开章节即写入阅读记录（此前只在翻页/跳页时保存，
+        # 导致"打开了却没记录"——阅读记录看起来不生效）
+        self._save_progress()
     
     # ---- Image Loading ----
     
