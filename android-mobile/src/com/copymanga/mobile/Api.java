@@ -1026,36 +1026,104 @@ public class Api {
         return parseComic(c);
     }
 
-    /** 首屏章节：只取默认分组（一次请求，最快，先把界面点亮） */
-    public List<Chapter> chaptersFast(String pathWord) throws Exception {
-        List<Chapter> out = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        JSONObject r = requestFast("/comic/" + pathWord
-                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
-        collectChapters(r, out, seen, "");
-        return out;
+    /**
+ * 章节分组信息（单行本 / 番外篇 / 默认话数 …）。
+     * pathWord = 分组接口路径（default / tankobon / extra …）
+     */
+    public static final class ChapterGroup {
+        public final String pathWord;
+        public final String name;
+        public final int count;
+        public ChapterGroup(String pathWord, String name, int count) {
+            this.pathWord = pathWord;
+            this.name = name;
+            this.count = count;
+        }
     }
 
-    /** 其余分组（后台补齐；exclude 里的 uuid 不会重复返回）
-     *  各分组并行拉取，避免串行等待。 */
-    public List<Chapter> chaptersOtherGroups(String pathWord, Set<String> exclude) throws Exception {
-        final List<Chapter> out = new ArrayList<>();
-        JSONObject r = requestFast("/comic/" + pathWord
-                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
+    /**
+     * 取章节分组清单。
+     *
+     * 【v1.8 修复】分组信息只在**漫画详情接口** /comic2/{pw} 的 results.groups 里，
+     * 章节接口 /comic/{pw}/group/{gp}/chapters 的响应中**没有 groups 字段**。
+     * 之前误从章节接口取分组 → 永远拿不到 → 单行本/番外篇整组丢失。
+     *
+     * 详情响应体积较大，这里做 60 秒短缓存，避免首屏/后台补齐各拉一次。
+     */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Object[]> GROUP_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<String, Object[]>();
+    private static final long GROUP_CACHE_MS = 60_000L;
+
+    public List<ChapterGroup> chapterGroups(String pathWord) throws Exception {
+        Object[] hit = GROUP_CACHE.get(pathWord);
+        if (hit != null && (Long) hit[1] > System.currentTimeMillis()) {
+            @SuppressWarnings("unchecked")
+            List<ChapterGroup> cached = (List<ChapterGroup>) hit[0];
+            return new ArrayList<ChapterGroup>(cached);
+        }
+        List<ChapterGroup> out = new ArrayList<>();
+        JSONObject r = requestFast("/comic2/" + pathWord + "?in_mainland=true");
         JSONObject groups = r.optJSONObject("groups");
         if (groups == null) return out;
-
-        final List<String> groupPaths = new ArrayList<>();
-        final List<String> groupNames = new ArrayList<>();
         java.util.Iterator<String> it = groups.keys();
         while (it.hasNext()) {
             String gk = it.next();
             JSONObject gv = groups.optJSONObject(gk);
             if (gv == null) continue;
             String gp = gv.optString("path_word", gk);
-            if ("default".equals(gp)) continue;
-            groupPaths.add(gp);
-            groupNames.add(gv.optString("name", gk));
+            String gn = gv.optString("name", gk);
+            int cnt = gv.optInt("count", 0);
+            out.add(new ChapterGroup(gp, gn, cnt));
+        }
+        // 默认分组排最前，其余按名称稳定排序
+        java.util.Collections.sort(out, new Comparator<ChapterGroup>() {
+            @Override
+            public int compare(ChapterGroup a, ChapterGroup b) {
+                boolean da = "default".equals(a.pathWord);
+                boolean db = "default".equals(b.pathWord);
+                if (da != db) return da ? -1 : 1;
+                return a.name.compareTo(b.name);
+            }
+        });
+        GROUP_CACHE.put(pathWord, new Object[]{out, System.currentTimeMillis() + GROUP_CACHE_MS});
+        return out;
+    }
+
+    /** 首屏章节：只取默认分组（一次请求，最快，先把界面点亮）
+     *  【v1.8】带上默认分组名，便于 UI 分区渲染 */
+    public List<Chapter> chaptersFast(String pathWord) throws Exception {
+        List<Chapter> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        String gname = "默认";
+        try {
+            List<ChapterGroup> gs = chapterGroups(pathWord);
+            for (ChapterGroup g : gs) {
+                if ("default".equals(g.pathWord)) { gname = g.name; break; }
+            }
+        } catch (Exception ignored) {
+        }
+        JSONObject r = requestFast("/comic/" + pathWord
+                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
+        collectChapters(r, out, seen, gname);
+        return out;
+    }
+
+    /** 其余分组（后台补齐；exclude 里的 uuid 不会重复返回）
+     *  各分组并行拉取，避免串行等待。
+     *
+     *  【v1.8 修复】分组清单来自**详情接口**（章节接口没有 groups 字段），
+     *  并且这里同时把分组名写进 Chapter.group，供 UI 分区渲染。 */
+    public List<Chapter> chaptersOtherGroups(String pathWord, Set<String> exclude) throws Exception {
+        final List<Chapter> out = new ArrayList<>();
+        List<ChapterGroup> groups = chapterGroups(pathWord);
+        if (groups.isEmpty()) return out;
+
+        final List<String> groupPaths = new ArrayList<>();
+        final List<String> groupNames = new ArrayList<>();
+        for (ChapterGroup g : groups) {
+            if ("default".equals(g.pathWord)) continue;
+            groupPaths.add(g.pathWord);
+            groupNames.add(g.name);
         }
         if (groupPaths.isEmpty()) return out;
 
@@ -1079,35 +1147,32 @@ public class Api {
                 }
             });
         }
-        latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        latch.await(15, java.util.concurrent.TimeUnit.SECONDS);
         return out;
     }
 
-    /** 章节列表（含分组遍历，与桌面端一致） */
+    /** 章节列表（含全部分组，与桌面端一致）
+     *  【v1.8 修复】分组清单来自详情接口（章节接口没有 groups 字段） */
     public List<Chapter> chapters(String pathWord) throws Exception {
         List<Chapter> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        JSONObject r = requestWithFallback("/comic/" + pathWord
-                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
-        collectChapters(r, out, seen, "");
-        JSONObject groups = r.optJSONObject("groups");
-        if (groups != null) {
-            java.util.Iterator<String> it = groups.keys();
-            while (it.hasNext()) {
-                String gk = it.next();
-                JSONObject gv = groups.optJSONObject(gk);
-                if (gv == null) continue;
-                String gp = gv.optString("path_word", gk);
-                String gn = gv.optString("name", gk);
-                if ("default".equals(gp)) continue;
-                try {
-                    JSONObject r2 = requestWithFallback("/comic/" + pathWord + "/group/" + gp
-                            + "/chapters?limit=500&offset=0&in_mainland=true");
-                    collectChapters(r2, out, seen, gn);
-                } catch (Exception ignored) {
-                }
-                android.os.SystemClock.sleep(120);
+        // 默认分组优先取，保证首屏内容先到位
+        try {
+            JSONObject r = requestWithFallback("/comic/" + pathWord
+                    + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
+            collectChapters(r, out, seen, "");
+        } catch (Exception ignored) {
+        }
+        List<ChapterGroup> groups = chapterGroups(pathWord);
+        for (ChapterGroup g : groups) {
+            if ("default".equals(g.pathWord)) continue;
+            try {
+                JSONObject r2 = requestWithFallback("/comic/" + pathWord + "/group/"
+                        + g.pathWord + "/chapters?limit=500&offset=0&in_mainland=true");
+                collectChapters(r2, out, seen, g.name);
+            } catch (Exception ignored) {
             }
+            android.os.SystemClock.sleep(120);
         }
         return out;
     }

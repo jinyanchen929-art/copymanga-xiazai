@@ -21,7 +21,9 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -42,11 +44,46 @@ public class LocalDetailActivity extends Activity {
     private String coverFile = "";
     private boolean expanded = false;
 
+    // ---------------- 【v1.8】本地 / 在线章节同步 ----------------
+    /**
+     * 统一的章节条目：本地与在线合并后的展示单元。
+     * name   = 章节名（本地目录名 / 在线章节名）
+     * group  = 所属分组（默认 / 单行本 / 番外篇 …），本地独有章节为"本地"
+     * count  = 本地已下载图片数（0 = 未下载）
+     * uuid   = 在线章节 uuid（未下载或本地独有时可能为空）
+     * online = 是否在在线章节列表中存在
+     */
+    private static class Item {
+        String name = "";
+        String group = "";
+        int count = 0;
+        String uuid = "";
+        boolean online = false;
+    }
+
+    private final List<Item> items = new ArrayList<>();
+    /** 在线章节（按分组顺序），用于与本地对齐 */
+    private final List<Api.Chapter> onlineChapters = new ArrayList<>();
+    /** 在线章节名 → uuid */
+    private final Map<String, String> onlineUuid = new HashMap<>();
+    /** 在线章节名 → 分组名 */
+    private final Map<String, String> onlineGroup = new HashMap<>();
+    /** 渲染行模型（分组标题行 + 章节行） */
+    private final List<LocalRow> rows = new ArrayList<>();
+
+    private static class LocalRow {
+        int type;          // 0=分组标题 1=章节
+        String group = "";
+        int start;         // 该行第一个条目在 items 中的下标
+        int count;         // 该行条目数
+    }
+
     private ChapterGridAdapter adapter;
     private TextView statusLine, expandFoot, progView;
     /** 勾选模式：选择要删除的章节 */
     private boolean selectMode = false;
-    private final java.util.Set<Integer> selected = new java.util.HashSet<>();
+    /** 【v1.8】勾选改用章节名索引，避免在线/本地合并后顺序变化导致错位 */
+    private final java.util.Set<String> selected = new java.util.HashSet<>();
     private Button delBtn, pickBtn;
     private ImageView coverView;
     private ListView list;
@@ -211,8 +248,9 @@ public class LocalDetailActivity extends Activity {
         pickBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 if (!selectMode) { toggleSelectMode(); return; }
+                // 【v1.8】全选只针对**已下载**的章节（未下载的没有本地文件可删）
                 if (selected.size() == chapters.size()) selected.clear();
-                else for (int i = 0; i < chapters.size(); i++) selected.add(i);
+                else for (String nm : chapters) selected.add(nm);
                 updateSelectUi();
                 adapter.notifyDataSetChanged();
             }
@@ -234,8 +272,11 @@ public class LocalDetailActivity extends Activity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // 章节列数随宽度变化 → 重建适配器视图
-        if (adapter != null) adapter.notifyDataSetChanged();
+        // 章节列数随宽度变化 → 行模型需按新列数重建
+        if (adapter != null) {
+            rebuildRows();
+            adapter.notifyDataSetChanged();
+        }
     }
 
     private void scan() {
@@ -269,12 +310,40 @@ public class LocalDetailActivity extends Activity {
                     }
                 } catch (Exception ignored) {
                 }
+
+                // ---------------- 【v1.8】拉取在线章节，与本地合并 ----------------
+                // 目的：本地页与在线页展示同一份章节结构（分组一致），
+                //       本地已下载的标 ✓，未下载的灰显可点击去下载。
+                final List<Api.Chapter> onl = new ArrayList<>();
+                final Map<String, String> onlUuid = new HashMap<>();
+                final Map<String, String> onlGroup = new HashMap<>();
+                String pw = getIntent().getStringExtra("pw");
+                if (pw == null) pw = "";
+                if (!pw.isEmpty()) {
+                    try {
+                        List<Api.Chapter> got = Prefs.getApi(LocalDetailActivity.this).chapters(pw);
+                        for (Api.Chapter c : got) {
+                            onl.add(c);
+                            onlUuid.put(c.name, c.uuid);
+                            onlGroup.put(c.name, c.group == null || c.group.isEmpty() ? "默认" : c.group);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+
                 ui.post(new Runnable() {
                     public void run() {
                         chapters.clear();
                         chapters.addAll(chs);
                         counts.clear();
                         counts.addAll(cs);
+                        onlineChapters.clear();
+                        onlineChapters.addAll(onl);
+                        onlineUuid.clear();
+                        onlineUuid.putAll(onlUuid);
+                        onlineGroup.clear();
+                        onlineGroup.putAll(onlGroup);
+                        mergeItems();
                         coverFile = cover;
                         if (coverView != null && cover != null && !cover.isEmpty()) {
                             ImgLoader.load("file:" + cover, coverView);
@@ -282,7 +351,7 @@ public class LocalDetailActivity extends Activity {
                         adapter.notifyDataSetChanged();
                         int total = 0;
                         for (int n : counts) total += n;
-                        statusLine.setText(chapters.size() + " 章 · " + total + " 张");
+                        statusLine.setText(summaryText(total));
                         updateSelectUi();
                         TextView prog = progView;
                         if (prog != null) {
@@ -326,9 +395,105 @@ public class LocalDetailActivity extends Activity {
         return "";
     }
 
+    /**
+     * 【v1.8】合并本地与在线章节为统一条目列表。
+     *
+     * 规则：
+     *  - 以**在线章节顺序**为骨架（保证两端章节列表结构一致）；
+     *  - 本地已下载的章节标 count>0，并挂上在线 uuid；
+     *  - 在线有但本地没有的章节 count=0（灰显，可点击去下载）；
+     *  - 本地独有（在线已下架）追加到末尾，分组记为「本地」。
+     */
+    private void mergeItems() {
+        items.clear();
+        java.util.Set<String> added = new java.util.HashSet<>();
+        // ① 在线章节为骨架
+        for (Api.Chapter c : onlineChapters) {
+            Item it = new Item();
+            it.name = c.name;
+            it.group = (c.group == null || c.group.isEmpty()) ? "默认" : c.group;
+            it.uuid = c.uuid;
+            it.online = true;
+            it.count = localCount(c.name);
+            items.add(it);
+            added.add(c.name);
+        }
+        // ② 本地独有章节追加
+        for (int i = 0; i < chapters.size(); i++) {
+            String nm = chapters.get(i);
+            if (added.contains(nm)) continue;
+            Item it = new Item();
+            it.name = nm;
+            it.group = "本地";
+            it.count = counts.get(i);
+            it.uuid = onlineUuid.containsKey(nm) ? onlineUuid.get(nm) : "";
+            it.online = onlineUuid.containsKey(nm);
+            items.add(it);
+            added.add(nm);
+        }
+        rebuildRows();
+    }
+
+    /** 某章节的本地图片数 */
+    private int localCount(String name) {
+        for (int i = 0; i < chapters.size(); i++) {
+            if (chapters.get(i).equals(name)) return counts.get(i);
+        }
+        return 0;
+    }
+
+    /** 状态行文案：本地已下载数 + 在线总数（totalImages<0 时不显示张数） */
+    private String summaryText(int totalImages) {
+        int dl = chapters.size();
+        StringBuilder sb = new StringBuilder();
+        if (onlineChapters.isEmpty()) {
+            sb.append(dl).append(" 章");
+            if (totalImages >= 0) sb.append(" · ").append(totalImages).append(" 张");
+            return sb.toString();
+        }
+        int missing = onlineChapters.size() - dl;
+        sb.append("已下载 ").append(dl).append(" 章");
+        if (totalImages >= 0) sb.append(" · ").append(totalImages).append(" 张");
+        if (missing > 0) sb.append(" · 未下载 ").append(missing);
+        sb.append(" · 在线共 ").append(onlineChapters.size()).append(" 章");
+        return sb.toString();
+    }
+
+    /** 依据 items 与分组重建行模型 */
+    private void rebuildRows() {
+        rows.clear();
+        int n = visibleItems();
+        if (n <= 0) return;
+        int c = cols();
+        int i = 0;
+        while (i < n) {
+            String g = items.get(i).group;
+            if (g == null || g.isEmpty()) g = "默认";
+            int j = i;
+            while (j < n && g.equals(items.get(j).group)) j++;
+            LocalRow hr = new LocalRow();
+            hr.type = 0;
+            hr.group = g;
+            hr.start = i;
+            hr.count = j - i;
+            rows.add(hr);
+            for (int k = i; k < j; k += c) {
+                LocalRow r = new LocalRow();
+                r.type = 1;
+                r.group = g;
+                r.start = k;
+                r.count = Math.min(c, j - k);
+                rows.add(r);
+            }
+            i = j;
+        }
+    }
+
+    private int cols() { return Ui.chipColumns(this); }
+
     private void updateExpandFoot() {
         if (expandFoot == null) return;
-        int n = chapters.size();
+        int n = items.size();
         if (n <= COLLAPSED_COUNT) {
             expandFoot.setVisibility(View.GONE);
             return;
@@ -337,6 +502,12 @@ public class LocalDetailActivity extends Activity {
         expandFoot.setText(expanded ? "▴ 收起" : ("▾ 显示全部 (" + n + ")"));
     }
 
+    /** 【v1.8】当前可见条目数（本地 + 在线合并后的条目） */
+    private int visibleItems() {
+        return expanded ? items.size() : Math.min(items.size(), COLLAPSED_COUNT);
+    }
+
+    /** 兼容旧逻辑：可见的本地章节数 */
     private int visibleCount() {
         return expanded ? chapters.size() : Math.min(chapters.size(), COLLAPSED_COUNT);
     }
@@ -364,28 +535,26 @@ public class LocalDetailActivity extends Activity {
                 public void onClick(View v) { toggleSelectMode(); }
             });
             pickBtn.setText("☑ 全选");
-            if (!chapters.isEmpty())
-                statusLine.setText(chapters.size() + " 章 · 点章节开始阅读");
+            if (!items.isEmpty()) statusLine.setText(summaryText(0));
         }
     }
 
-    /** 删除勾选的章节 */
+    /** 删除勾选的章节（【v1.8】按章节名索引） */
     private void deleteSelected() {
         if (selected.isEmpty()) {
             Toast.makeText(this, "请先勾选要删除的章节", Toast.LENGTH_SHORT).show();
             return;
         }
-        final List<Integer> idxs = new ArrayList<>(selected);
+        final List<String> names = new ArrayList<>(selected);
         new android.app.AlertDialog.Builder(this)
                 .setTitle("删除确认")
-                .setMessage("将删除 " + idxs.size() + " 章的本地文件，不可恢复。")
+                .setMessage("将删除 " + names.size() + " 章的本地文件，不可恢复。")
                 .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
                     public void onClick(android.content.DialogInterface d, int w) {
                         int n = 0;
-                        for (int i : idxs) {
-                            if (i < 0 || i >= chapters.size()) continue;
+                        for (String nm : names) {
                             File dir = new File(new File(Downloader.rootDir(LocalDetailActivity.this),
-                                    Downloader.safe(comicName)), Downloader.safe(chapters.get(i)));
+                                    Downloader.safe(comicName)), Downloader.safe(nm));
                             if (deleteRec(dir)) n++;
                         }
                         Toast.makeText(LocalDetailActivity.this, "已删除 " + n + " 章",
@@ -453,20 +622,91 @@ public class LocalDetailActivity extends Activity {
         startActivity(i);
     }
 
-    /** 章节胶囊网格 */
+    /** 【v1.8】按章节名打开（合并后顺序变化，下标不再可靠） */
+    private void openChapterByName(String ch) {
+        int idx = chapters.indexOf(ch);
+        if (idx < 0) {
+            Toast.makeText(this, "该章节尚未下载", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File dir = new File(new File(Downloader.rootDir(this), Downloader.safe(comicName)),
+                Downloader.safe(ch));
+        Intent i = new Intent(this, ReaderActivity.class);
+        i.putExtra("local_dir", dir.getAbsolutePath());
+        i.putExtra("comic_name", comicName);
+        i.putExtra("chapter_name", ch);
+        i.putExtra("title", comicName + " · " + ch);
+        if (coverFile != null && !coverFile.isEmpty()) i.putExtra("cover", "file:" + coverFile);
+        i.putExtra("index", idx);
+        startActivity(i);
+    }
+
+    /** 【v1.8】跳到在线详情页（用于下载未下载的章节） */
+    private void openOnlineDetail(String chapterName) {
+        String pw = getIntent().getStringExtra("pw");
+        if (pw == null || pw.isEmpty()) {
+            Toast.makeText(this, "缺少漫画标识，无法打开在线页", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent i = new Intent(this, ComicDetailActivity.class);
+        i.putExtra("name", comicName);
+        i.putExtra("pw", pw);
+        if (coverFile != null && !coverFile.isEmpty()) i.putExtra("cover", "file:" + coverFile);
+        startActivity(i);
+    }
+
+    /** 章节胶囊网格（【v1.8】按分组分区展示，本地/在线状态同步） */
     class ChapterGridAdapter extends BaseAdapter {
         /** 每行胶囊数：手机 2 列，平板 3-4 列（按宽度自适应） */
         private int cols() { return Ui.chipColumns(LocalDetailActivity.this); }
 
-        public int getCount() {
-            int c = cols();
-            return (visibleCount() + c - 1) / c;
-        }
+        public int getCount() { return rows.size(); }
 
-        public Object getItem(int i) { return chapters.get(i * cols()); }
+        public Object getItem(int i) { return rows.get(i); }
         public long getItemId(int i) { return i; }
 
         public View getView(int row, View cv, ViewGroup parent) {
+            final LocalRow rm = rows.get(row);
+            if (rm.type == 0) return buildGroupRow(rm, cv);
+            return buildChipsRow(rm, cv);
+        }
+
+        /** 分组标题行 */
+        private View buildGroupRow(LocalRow rm, View cv) {
+            LinearLayout box = (LinearLayout) cv;
+            if (box == null) {
+                box = Ui.vertical(LocalDetailActivity.this);
+                box.setBackgroundColor(Ui.BG);
+                box.setPadding(Ui.dp(LocalDetailActivity.this, 4),
+                        Ui.dp(LocalDetailActivity.this, 12),
+                        Ui.dp(LocalDetailActivity.this, 4),
+                        Ui.dp(LocalDetailActivity.this, 4));
+                LinearLayout line = Ui.horizontal(LocalDetailActivity.this);
+                line.setGravity(Gravity.CENTER_VERTICAL);
+                TextView title = Ui.text(LocalDetailActivity.this, "", 13.5f, Ui.TEXT, true);
+                title.setTag("gt");
+                line.addView(title);
+                TextView cnt = Ui.text(LocalDetailActivity.this, "", 11.5f, Ui.TEXT2, false);
+                cnt.setTag("gc");
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                clp.leftMargin = Ui.dp(LocalDetailActivity.this, 8);
+                line.addView(cnt, clp);
+                box.addView(line);
+                cv = box;
+            }
+            // 统计该组已下载数
+            int dl = 0;
+            for (int k = 0; k < rm.count; k++) {
+                if (items.get(rm.start + k).count > 0) dl++;
+            }
+            ((TextView) box.findViewWithTag("gt")).setText(rm.group);
+            ((TextView) box.findViewWithTag("gc")).setText(
+                    rm.count + " 章" + (dl > 0 && dl < rm.count ? "（已下载 " + dl + "）" : ""));
+            return box;
+        }
+
+        private View buildChipsRow(LocalRow rm, View cv) {
             final int nCols = cols();
             LinearLayout line;
             TextView[] chips;
@@ -521,22 +761,35 @@ public class LocalDetailActivity extends Activity {
             }
 
             for (int k = 0; k < nCols; k++) {
-                final int idx = row * nCols + k;
+                // 【v1.8】条目下标由行模型的 start 推导（分组标题行占用行号）
+                final int idx = rm.start + k;
+                final String name = (k < rm.count && idx < items.size())
+                        ? items.get(idx).name : "";
+                final int dlCount = (k < rm.count && idx < items.size())
+                        ? items.get(idx).count : 0;
+                final boolean hasLocal = dlCount > 0;
                 TextView t = chips[k];
-                if (idx >= visibleCount()) {
+                if (name.isEmpty()) {
                     t.setVisibility(View.INVISIBLE);
                     t.setOnClickListener(null);
+                    t.setOnLongClickListener(null);
                     continue;
                 }
                 t.setVisibility(View.VISIBLE);
-                String name = chapters.get(idx);
                 boolean current = name.equals(Prefs.lastChapter(LocalDetailActivity.this, comicName));
-                boolean picked = selected.contains(idx);
+                boolean picked = selected.contains(name);
                 if (picked) {
                     t.setText("✓ " + name);
                     t.setTextColor(Color.WHITE);
                     t.setBackground(Ui.round(Color.parseColor("#C62828"), 12, LocalDetailActivity.this));
                     t.setTypeface(null, Typeface.BOLD);
+                } else if (!hasLocal) {
+                    // 【v1.8】在线有但本地未下载 → 灰显，点击去下载
+                    t.setText(name);
+                    t.setTextColor(Color.parseColor("#AEB4C2"));
+                    t.setBackground(Ui.roundStroke(Color.parseColor("#FFFFFF"), 12,
+                            Color.parseColor("#DFE3EC"), LocalDetailActivity.this));
+                    t.setTypeface(null, Typeface.NORMAL);
                 } else {
                     t.setText((current ? "▶ " : "") + name);
                 if (current) {
@@ -552,9 +805,9 @@ public class LocalDetailActivity extends Activity {
                 }
                 t.setOnLongClickListener(new View.OnLongClickListener() {
                     public boolean onLongClick(View v) {
-                        if (!selectMode) {
+                        if (!selectMode && hasLocal) {
                             selected.clear();
-                            selected.add(idx);
+                            selected.add(name);
                             selectMode = true;
                             updateSelectUi();
                             adapter.notifyDataSetChanged();
@@ -567,12 +820,19 @@ public class LocalDetailActivity extends Activity {
                 t.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View v) {
                         if (selectMode) {
-                            if (selected.contains(idx)) selected.remove(idx);
-                            else selected.add(idx);
+                            if (!hasLocal) return;
+                            if (selected.contains(name)) selected.remove(name);
+                            else selected.add(name);
                             updateSelectUi();
                             adapter.notifyDataSetChanged();
+                        } else if (hasLocal) {
+                            openChapterByName(name);
                         } else {
-                            openChapter(idx, false);
+                            // 未下载 → 提示并跳到在线详情页下载
+                            Toast.makeText(LocalDetailActivity.this,
+                                    "「" + name + "」尚未下载，可到在线详情页下载",
+                                    Toast.LENGTH_SHORT).show();
+                            openOnlineDetail(name);
                         }
                     }
                 });

@@ -176,6 +176,7 @@ public class ComicDetailActivity extends Activity {
         expandFoot.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 expanded = !expanded;
+                rebuildRows();          // 【v1.8】展开/收起后行数变化
                 adapter.notifyDataSetChanged();
                 updateExpandFoot();
             }
@@ -326,8 +327,11 @@ public class ComicDetailActivity extends Activity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // 章节列数随宽度变化 → 重建适配器视图
-        if (adapter != null) adapter.notifyDataSetChanged();
+        // 章节列数随宽度变化 → 行模型需按新列数重建
+        if (adapter != null) {
+            rebuildRows();
+            adapter.notifyDataSetChanged();
+        }
     }
 
     private void loadChapters() {
@@ -357,6 +361,7 @@ public class ComicDetailActivity extends Activity {
                         chapters.addAll(first);
                         localMap.clear();
                         localMap.putAll(lm);
+                        rebuildRows();          // 【v1.8】按分组重建行模型
                         adapter.notifyDataSetChanged();
                         statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
                         updateExpandFoot();
@@ -378,6 +383,7 @@ public class ComicDetailActivity extends Activity {
                         public void run() {
                             chapters.addAll(extra);
                             localMap.putAll(lm2);
+                            rebuildRows();      // 【v1.8】补齐分组后重建行模型
                             adapter.notifyDataSetChanged();
                             statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
                             updateExpandFoot();
@@ -578,19 +584,113 @@ public class ComicDetailActivity extends Activity {
 
     // ------------------------------------------------------------ 章节网格
 
+    /**
+     * 渲染行模型。
+     * 【v1.8】章节按分组（默认 / 单行本 / 番外篇 …）分区展示，
+     * 行分为两种：分组标题行、章节胶囊行。
+     */
+    private static class Row {
+        /** 0=分组标题  1=章节胶囊 */
+        int type;
+        /** 分组名 */
+        String group = "";
+        /** 该行第一个章节在 chapters 中的下标 */
+        int start;
+        /** 该行的章节数（分组标题行为 0） */
+        int count;
+    }
+
+    private static final int ROW_GROUP = 0;
+    private static final int ROW_CHIPS = 1;
+
+    private final List<Row> rows = new ArrayList<>();
+
+    /**
+     * 依据当前章节列表与分组信息重建行模型。
+     * 折叠状态下只显示前 COLLAPSED_COUNT 章。
+     */
+    private void rebuildRows() {
+        rows.clear();
+        int n = visibleCount();
+        if (n <= 0) return;
+        int c = cols();
+        int i = 0;
+        while (i < n) {
+            String g = chapters.get(i).group;
+            if (g == null || g.isEmpty()) g = "默认";
+            int j = i;
+            while (j < n && g.equals(chapters.get(j).group)) j++;
+            // 分组标题行
+            Row hr = new Row();
+            hr.type = ROW_GROUP;
+            hr.group = g;
+            hr.start = i;
+            hr.count = j - i;
+            rows.add(hr);
+            // 章节胶囊行
+            for (int k = i; k < j; k += c) {
+                Row r = new Row();
+                r.type = ROW_CHIPS;
+                r.group = g;
+                r.start = k;
+                r.count = Math.min(c, j - k);
+                rows.add(r);
+            }
+            i = j;
+        }
+    }
+
+    /** 当前列数（与适配器一致） */
+    private int cols() { return Ui.chipColumns(this); }
+
     class ChapterGridAdapter extends BaseAdapter {
         /** 每行胶囊数：手机 2 列，平板 3-4 列（按宽度自适应） */
         private int cols() { return Ui.chipColumns(ComicDetailActivity.this); }
 
-        public int getCount() {
-            int c = cols();
-            return (visibleCount() + c - 1) / c;
-        }
+        public int getCount() { return rows.size(); }
 
-        public Object getItem(int row) { return chapters.get(row * cols()); }
+        public Object getItem(int row) { return rows.get(row); }
         public long getItemId(int row) { return row; }
 
         public View getView(int row, View cv, ViewGroup parent) {
+            final Row rm = rows.get(row);
+            if (rm.type == ROW_GROUP) {
+                return buildGroupRow(rm, cv);
+            }
+            return buildChipsRow(rm, cv);
+        }
+
+        /** 分组标题行 */
+        private View buildGroupRow(Row rm, View cv) {
+            LinearLayout box = (LinearLayout) cv;
+            TextView tv;
+            if (box == null) {
+                box = Ui.vertical(ComicDetailActivity.this);
+                box.setBackgroundColor(Ui.BG);
+                box.setPadding(Ui.dp(ComicDetailActivity.this, 4),
+                        Ui.dp(ComicDetailActivity.this, 12),
+                        Ui.dp(ComicDetailActivity.this, 4),
+                        Ui.dp(ComicDetailActivity.this, 4));
+                LinearLayout line = Ui.horizontal(ComicDetailActivity.this);
+                line.setGravity(Gravity.CENTER_VERTICAL);
+                TextView title = Ui.text(ComicDetailActivity.this, "", 13.5f, Ui.TEXT, true);
+                title.setTag("gt");
+                line.addView(title);
+                TextView cnt = Ui.text(ComicDetailActivity.this, "", 11.5f, Ui.TEXT2, false);
+                cnt.setTag("gc");
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                clp.leftMargin = Ui.dp(ComicDetailActivity.this, 8);
+                line.addView(cnt, clp);
+                box.addView(line);
+                cv = box;
+            }
+            ((TextView) box.findViewWithTag("gt")).setText(rm.group);
+            ((TextView) box.findViewWithTag("gc")).setText(rm.count + " 章");
+            return box;
+        }
+
+        private View buildChipsRow(Row rm, View cv) {
             final int nCols = cols();
             LinearLayout line;
             TextView[] chips;
@@ -644,9 +744,11 @@ public class ComicDetailActivity extends Activity {
             }
 
             for (int k = 0; k < nCols; k++) {
-                final int idx = row * nCols + k;
+                // 【v1.8】章节下标由行模型的 start 推导（分组标题行会占用行号，
+                //   不能再用 row * nCols + k）
+                final int idx = rm.start + k;
                 TextView t = chips[k];
-                if (idx >= visibleCount()) {
+                if (k >= rm.count || idx >= visibleCount()) {
                     t.setVisibility(View.INVISIBLE);
                     t.setOnClickListener(null);
                     continue;
