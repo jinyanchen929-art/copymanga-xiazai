@@ -59,7 +59,7 @@ _HAS_CURL = _CURL_EXE is not None
 # ============================================================
 # Config
 # ============================================================
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_gui_config.json")
 READING_PROGRESS_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_reading_progress.json")
 
