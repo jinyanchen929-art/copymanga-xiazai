@@ -1729,21 +1729,24 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 File root = Downloader.rootDir(MainActivity.this);
                 File[] comics = root.listFiles();
                 if (comics != null) {
-                    Arrays.sort(comics);
+                    // 【v1.9】漫画目录自然排序
+                    NaturalSort.sort(comics);
                     for (File c : comics) {
                         if (!c.isDirectory()) continue;
                         LocalItem it = new LocalItem();
                         it.comic = c.getName();
                         File[] chs = c.listFiles();
                         if (chs == null) continue;
-                        Arrays.sort(chs);
+                        // 【v1.9】章节自然排序
+                        NaturalSort.sort(chs);
                         for (File ch : chs) {
                             if (!ch.isDirectory()) continue;
                             File[] imgs = ch.listFiles();
                             int n = 0;
                             String first = null;
                             if (imgs != null) {
-                                Arrays.sort(imgs);
+                                // 【v1.9】页面自然排序（封面取真正第一页）
+                                NaturalSort.sort(imgs);
                                 for (File f : imgs) {
                                     String lf = f.getName().toLowerCase();
                                     if (lf.endsWith(".jpg") || lf.endsWith(".jpeg")

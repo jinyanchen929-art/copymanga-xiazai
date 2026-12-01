@@ -170,12 +170,14 @@ public class LocalStore {
             File dir = new File(root, Downloader.safe(comic));
             File[] chs = dir.listFiles();
             if (chs == null) return "";
-            Arrays.sort(chs);
+            // 【v1.9】章节自然排序
+            NaturalSort.sort(chs);
             for (File ch : chs) {
                 if (!ch.isDirectory()) continue;
                 File[] imgs = ch.listFiles();
                 if (imgs == null) continue;
-                Arrays.sort(imgs);
+                // 【v1.9】页面自然排序
+                NaturalSort.sort(imgs);
                 for (File f : imgs) {
                     String lf = f.getName().toLowerCase();
                     if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")

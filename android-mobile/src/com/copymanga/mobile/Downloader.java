@@ -451,7 +451,10 @@ public class Downloader {
                                         .replaceAll("\\.h\\d+x\\.", ".h1500x.");
                             }
                             String ext = u.contains(".webp") ? ".webp" : ".jpg";
-                            File f = new File(dir, String.format(Locale.US, "%04d%s", idx, ext));
+                            // 【v1.9】按总页数动态补零宽度，保证文件名天然按数字序排列
+                            //   （固定 %04d 在超过 9999 页时会变成 5 位，仍能自然排序）
+                            int width = Math.max(4, String.valueOf(Math.max(1, urls.size())).length());
+                            File f = new File(dir, String.format(Locale.US, "%0" + width + "d%s", idx, ext));
                             boolean ok;
                             if (f.exists() && f.length() > 0) {
                                 // 已完整下载 → 跳过（不浪费流量），但要计入字节进度

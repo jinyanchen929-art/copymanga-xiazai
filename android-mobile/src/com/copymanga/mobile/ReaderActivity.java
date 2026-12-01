@@ -434,11 +434,8 @@ public class ReaderActivity extends Activity {
             if (subs == null) return;
             List<File> dirs = new ArrayList<>();
             for (File f : subs) if (f.isDirectory()) dirs.add(f);
-            Collections.sort(dirs, new Comparator<File>() {
-                public int compare(File a, File b) {
-                    return a.getName().compareTo(b.getName());
-                }
-            });
+            // 【v1.9】自然排序：第09話 < 第10話 < 第100話（字典序会错乱）
+            NaturalSort.sortFiles(dirs);
             for (File f : dirs) localChapters.add(f.getName());
             for (int i = 0; i < localChapters.size(); i++) {
                 if (localChapters.get(i).equals(cur.getName())) { index = i; break; }
@@ -511,7 +508,8 @@ public class ReaderActivity extends Activity {
                 final List<String> urls = new ArrayList<>();
                 File[] fs = dir.listFiles();
                 if (fs != null) {
-                    Arrays.sort(fs);
+                    // 【v1.9】页面按自然序排列（0002.jpg 应在 0010.jpg 之前）
+                    NaturalSort.sort(fs);
                     for (File f : fs) {
                         String lf = f.getName().toLowerCase();
                         if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")

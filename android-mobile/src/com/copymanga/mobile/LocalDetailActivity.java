@@ -290,7 +290,8 @@ public class LocalDetailActivity extends Activity {
                             Downloader.safe(comicName));
                     File[] subs = dir.listFiles();
                     if (subs != null) {
-                        Arrays.sort(subs);
+                        // 【v1.9】章节目录自然排序：第09話 < 第10話 < 第100話
+                        NaturalSort.sort(subs);
                         for (File f : subs) {
                             if (!f.isDirectory()) continue;
                             int n = 0;
@@ -376,12 +377,14 @@ public class LocalDetailActivity extends Activity {
             File dir = new File(Downloader.rootDir(this), Downloader.safe(comicName));
             File[] chs = dir.listFiles();
             if (chs == null) return "";
-            Arrays.sort(chs);
+            // 【v1.9】章节自然排序
+            NaturalSort.sort(chs);
             for (File ch : chs) {
                 if (!ch.isDirectory()) continue;
                 File[] imgs = ch.listFiles();
                 if (imgs == null) continue;
-                Arrays.sort(imgs);
+                // 【v1.9】页面自然排序（封面取第一张 = 真正的第一页）
+                NaturalSort.sort(imgs);
                 for (File f : imgs) {
                     String lf = f.getName().toLowerCase();
                     if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")
