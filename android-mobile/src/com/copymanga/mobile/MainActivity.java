@@ -984,7 +984,7 @@ public class MainActivity extends Activity implements Downloader.Listener {
                     bindCard(card, it);
                     // 关键修复：按卡片绑定点击，左/右卡片各自对应自己的漫画
                     card.setOnClickListener(new View.OnClickListener() {
-                        public void onClick(View v) { openLocalDetail(it); }
+                        public void onClick(View v) { openLocalDetailPage(it); }
                     });
                     card.setVisibility(View.VISIBLE);
                 } else {
@@ -1137,7 +1137,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     private void loadHistory() {
         histItems.clear();
-        histItems.addAll(LocalStore.history(this));
+        // 每本漫画只显示最新一条（历史里可能残留旧版按章节记录的重复项）
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (LocalStore.Hist h : LocalStore.history(this)) {
+            if (seen.add(h.comic)) histItems.add(h);
+        }
         histAdapter.notifyDataSetChanged();
         histEmpty.setText(histItems.isEmpty()
                 ? "还没有阅读记录\n打开任意章节后会自动记录" : "");
@@ -1525,6 +1529,13 @@ public class MainActivity extends Activity implements Downloader.Listener {
         i.putExtra("author", c.author);
         i.putExtra("status", c.status);
         i.putExtra("brief", c.brief);
+        startActivity(i);
+    }
+
+    /** 打开本地漫画详情页（章节胶囊 + 进度标记，可直接跳读） */
+    private void openLocalDetailPage(final LocalItem it) {
+        Intent i = new Intent(MainActivity.this, LocalDetailActivity.class);
+        i.putExtra("comic_name", it.comic);
         startActivity(i);
     }
 

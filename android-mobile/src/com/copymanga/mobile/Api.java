@@ -348,6 +348,41 @@ public class Api {
         return parseComic(c);
     }
 
+    /** 首屏章节：只取默认分组（一次请求，最快，先把界面点亮） */
+    public List<Chapter> chaptersFast(String pathWord) throws Exception {
+        List<Chapter> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        JSONObject r = requestWithFallback("/comic/" + pathWord
+                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
+        collectChapters(r, out, seen, "");
+        return out;
+    }
+
+    /** 其余分组（后台补齐；exclude 里的 uuid 不会重复返回） */
+    public List<Chapter> chaptersOtherGroups(String pathWord, Set<String> exclude) throws Exception {
+        List<Chapter> out = new ArrayList<>();
+        JSONObject r = requestWithFallback("/comic/" + pathWord
+                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
+        JSONObject groups = r.optJSONObject("groups");
+        if (groups == null) return out;
+        java.util.Iterator<String> it = groups.keys();
+        while (it.hasNext()) {
+            String gk = it.next();
+            JSONObject gv = groups.optJSONObject(gk);
+            if (gv == null) continue;
+            String gp = gv.optString("path_word", gk);
+            if ("default".equals(gp)) continue;
+            try {
+                JSONObject r2 = requestWithFallback("/comic/" + pathWord + "/group/" + gp
+                        + "/chapters?limit=500&offset=0&in_mainland=true");
+                collectChapters(r2, out, exclude, gv.optString("name", gk));
+            } catch (Exception ignored) {
+            }
+            android.os.SystemClock.sleep(100);
+        }
+        return out;
+    }
+
     /** 章节列表（含分组遍历，与桌面端一致） */
     public List<Chapter> chapters(String pathWord) throws Exception {
         List<Chapter> out = new ArrayList<>();

@@ -24,43 +24,65 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 阅读器（v1.2 新版视觉）：
- * 深色画布 + 悬浮圆角工具栏 + 底部进度条，图片按原始比例铺满宽度，竖向连续阅读。
+ * 全功能阅读器（v1.4）：
+ *  - 两种阅读模式：**左右翻页**（单页，RTL 可切换）/ **上下滚动**（条漫连续）
+ *  - 手势：左右滑动翻页；点击左 1/3 上一页、右 1/3 下一页、中间显示/隐藏工具栏；上下滑动滚动
+ *  - **自动翻页**（关 / 3s / 5s / 10s），到末页自动切下一章
+ *  - 在线阅读与本地阅读**同一套** UI 与交互，本地同样支持章节切换
  */
 public class ReaderActivity extends Activity {
 
     private static final int BG = 0xFF0D0D12;
-    private static final int PANEL = 0xE61C1C26;   // 悬浮面板
-    private static final int ACCENT = 0xFF7C6BFF;
+    private static final int PANEL = 0xE61C1C26;
 
-    private final ExecutorService net = Executors.newFixedThreadPool(1);
+    private static final int MODE_PAGER = 0;
+    private static final int MODE_SCROLL = 1;
+
+    private final ExecutorService net = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String pw, comicName = "", localDir, title, chapterName = "", coverUrl = "";
-    private ArrayList<String> names = new ArrayList<>();
-    private ArrayList<String> uuids = new ArrayList<>();
+    private ArrayList<String> names = new ArrayList<>();     // 章节名（在线）
+    private ArrayList<String> uuids = new ArrayList<>();     // 章节 uuid（在线）
+    private final List<String> localChapters = new ArrayList<>(); // 本地章节（目录名）
     private int index = 0;
 
-    private ListView list;
-    private PageAdapter adapter;
+    private int mode = MODE_PAGER;
+    private boolean rtl = true;
+
+    private FrameLayout center;
+    private PagerView pager;
+    private ListView scrollList;
+    private ScrollAdapter scrollAdapter;
+    private List<String> currentUrls = new ArrayList<>();
+
     private LinearLayout topBar, bottomBar;
-    private TextView titleView, pageView, subTitleView;
+    private TextView titleView, pageView, subTitleView, modeBtn, autoBtn, posView, dirBtn;
     private ProgressBar pageBar;
     private boolean barsVisible = true;
     private final Handler autoHide = new Handler(Looper.getMainLooper());
     private Runnable hideTask;
+
+    // 自动翻页
+    private int autoSeconds = 0;   // 0=关闭
+    private final int[] AUTO_OPTIONS = {0, 3, 5, 10};
+    private int autoIdx = 0;
+    private final Handler autoHandler = new Handler(Looper.getMainLooper());
+    private Runnable autoTask;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         ImgLoader.init(getApplicationContext());
         Intent i = getIntent();
-        pw = i.getStringExtra("pw");
+        pw = nz(i.getStringExtra("pw"));
         comicName = nz(i.getStringExtra("comic_name"));
         localDir = i.getStringExtra("local_dir");
         title = i.getStringExtra("title");
@@ -71,50 +93,70 @@ public class ReaderActivity extends Activity {
         ArrayList<String> u1 = i.getStringArrayListExtra("chapter_uuids");
         if (n1 != null) names = n1;
         if (u1 != null) uuids = u1;
+        mode = i.getIntExtra("mode", MODE_PAGER);
+
         buildUi();
-        if (localDir != null) loadLocal(localDir);
-        else loadOnline(index);
+        if (localDir != null) {
+            scanLocalChapters();
+            loadLocalChapter(index, true);
+        } else {
+            loadOnline(index, true);
+        }
         scheduleAutoHide();
     }
 
     private static String nz(String s) { return s == null ? "" : s; }
 
-    private int roundBg(int color, float radiusDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(Ui.dp(this, radiusDp));
-        return 0; // 占位（不使用返回值）
-    }
-
-    private GradientDrawable panel(int color, float radiusDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(Ui.dp(this, radiusDp));
-        return g;
-    }
-
-    private GradientDrawable circle(int color) {
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        g.setColor(color);
-        return g;
-    }
+    // ================================================================ UI
 
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
 
-        list = new ListView(this);
-        list.setDivider(null);
-        list.setDividerHeight(0);
-        list.setBackgroundColor(BG);
-        list.setCacheColorHint(Color.TRANSPARENT);
-        list.setVerticalScrollBarEnabled(false);
-        list.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2));
-        adapter = new PageAdapter();
-        list.setAdapter(adapter);
-        root.addView(list, new FrameLayout.LayoutParams(
+        center = new FrameLayout(this);
+        root.addView(center, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---------- 翻页模式 ----------
+        pager = new PagerView(this);
+        pager.setOnPageListener(new PagerView.OnPageListener() {
+            public void onPageChanged(int index, int total) { updateIndicator(index, total); }
+
+            public void onTapArea(int area) {
+                if (area == 1) { toggleBars(); return; }
+                boolean next = rtl ? (area == 0) : (area == 2);
+                if (next) turnPage(1); else turnPage(-1);
+            }
+
+            public void onUserInteract() { stopAuto(); }
+        });
+        center.addView(pager, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---------- 滚动模式 ----------
+        scrollAdapter = new ScrollAdapter();
+        scrollList = new ListView(this);
+        scrollList.setDivider(null);
+        scrollList.setDividerHeight(0);
+        scrollList.setBackgroundColor(BG);
+        scrollList.setCacheColorHint(Color.TRANSPARENT);
+        scrollList.setVerticalScrollBarEnabled(false);
+        scrollList.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2));
+        scrollList.setAdapter(scrollAdapter);
+        scrollList.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) { toggleBars(); }
+        });
+        scrollList.setOnScrollListener(new AbsListView.OnScrollListener() {
+            public void onScrollStateChanged(AbsListView v, int s) {
+                if (s == SCROLL_STATE_IDLE) saveProgressNow();
+            }
+            public void onScroll(AbsListView v, int first, int vis, int total) {
+                updateIndicator(first, total);
+            }
+        });
+        center.addView(scrollList, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        scrollList.setVisibility(View.GONE);
 
         // ---------- 顶部悬浮栏 ----------
         topBar = Ui.horizontal(this);
@@ -144,11 +186,24 @@ public class ReaderActivity extends Activity {
         titles.addView(subTitleView);
         topBar.addView(titles);
 
+        modeBtn = Ui.text(this, "翻页", 11.5f, 0xFFD0D0DC, true);
+        modeBtn.setGravity(Gravity.CENTER);
+        modeBtn.setPadding(Ui.dp(this, 9), Ui.dp(this, 5), Ui.dp(this, 9), Ui.dp(this, 5));
+        modeBtn.setBackground(panel(0x33FFFFFF, 12));
+        topBar.addView(modeBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        modeBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { cycleMode(); }
+        });
+
         pageView = Ui.text(this, "", 11.5f, Color.WHITE, true);
         pageView.setGravity(Gravity.CENTER);
         pageView.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
         pageView.setBackground(panel(0x33FFFFFF, 12));
-        topBar.addView(pageView);
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pvLp.leftMargin = Ui.dp(this, 8);
+        topBar.addView(pageView, pvLp);
 
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -156,7 +211,7 @@ public class ReaderActivity extends Activity {
         topLp.setMargins(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), 0);
         root.addView(topBar, topLp);
 
-        // ---------- 底部悬浮栏：进度条 + 上下章 ----------
+        // ---------- 底部悬浮栏 ----------
         bottomBar = Ui.vertical(this);
         bottomBar.setBackground(panel(PANEL, 18));
         bottomBar.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
@@ -164,9 +219,8 @@ public class ReaderActivity extends Activity {
         pageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         pageBar.setMax(1000);
         pageBar.setProgressDrawable(getResources().getDrawable(R.drawable.progress_bar));
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4));
-        bottomBar.addView(pageBar, plp);
+        bottomBar.addView(pageBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4)));
 
         LinearLayout nav = Ui.horizontal(this);
         nav.setGravity(Gravity.CENTER_VERTICAL);
@@ -187,7 +241,7 @@ public class ReaderActivity extends Activity {
 
         TextView chapterPos = Ui.text(this, "", 12, Color.WHITE, true);
         chapterPos.setGravity(Gravity.CENTER);
-        chapterPos.setTag("pos");
+        posView = chapterPos;
         nav.addView(chapterPos, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
 
@@ -207,44 +261,362 @@ public class ReaderActivity extends Activity {
 
         bottomBar.addView(nav);
 
+        // 自动翻页 + 方向
+        LinearLayout tools = Ui.horizontal(this);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        tools.setPadding(0, Ui.dp(this, 6), 0, 0);
+
+        autoBtn = Ui.text(this, "⏱ 自动翻页 关", 11.5f, 0xFFD0D0DC, true);
+        autoBtn.setGravity(Gravity.CENTER);
+        autoBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        autoBtn.setBackground(panel(0x33FFFFFF, 12));
+        tools.addView(autoBtn);
+        autoBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { cycleAuto(); }
+        });
+
+        dirBtn = Ui.text(this, "", 11.5f, 0xFFD0D0DC, true);
+        dirBtn.setGravity(Gravity.CENTER);
+        dirBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        dirBtn.setBackground(panel(0x33FFFFFF, 12));
+        LinearLayout.LayoutParams dirLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dirLp.leftMargin = Ui.dp(this, 8);
+        tools.addView(dirBtn, dirLp);
+        dirBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleRtl(); }
+        });
+
+        bottomBar.addView(tools);
+
         FrameLayout.LayoutParams botLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         botLp.gravity = Gravity.BOTTOM;
         botLp.setMargins(Ui.dp(this, 10), 0, Ui.dp(this, 10), Ui.dp(this, 10));
         root.addView(bottomBar, botLp);
 
-        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
-                toggleBars();
-            }
-        });
-        list.setOnScrollListener(new AbsListView.OnScrollListener() {
-            public void onScrollStateChanged(AbsListView v, int s) {
-                if (s == SCROLL_STATE_IDLE) saveProgressNow();
-            }
-            public void onScroll(AbsListView v, int first, int vis, int total) {
-                updateIndicator(first, total);
-            }
-        });
         setContentView(root);
+        dirBtnText();
+        applyMode();
     }
 
+    private GradientDrawable panel(int color, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(Ui.dp(this, radiusDp));
+        return g;
+    }
+
+    private GradientDrawable circle(int color) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(color);
+        return g;
+    }
+
+    // ================================================================ 模式
+
+    /** 切章节后要从第 1 页重新开始 */
+    private boolean resetPage = false;
+
+    private void applyMode() {
+        if (pager == null || modeBtn == null) return;
+        boolean pagerMode = (mode == MODE_PAGER);
+        // 切模式时保留当前页；切章节时回到第 1 页
+        int keep = (resetPage || currentUrls.isEmpty()) ? 0 : currentPage();
+        resetPage = false;
+        pager.setVisibility(pagerMode ? View.VISIBLE : View.GONE);
+        scrollList.setVisibility(pagerMode ? View.GONE : View.VISIBLE);
+        pager.setRtl(rtl);
+        modeBtn.setText(pagerMode ? "翻页" : "滚动");
+        if (pagerMode) {
+            pager.setPages(currentUrls);
+            if (keep > 0) pager.setCurrent(keep, false);
+        } else {
+            scrollAdapter.setUrls(currentUrls);
+            if (keep > 0) scrollList.setSelection(keep);
+        }
+        updateIndicator(pagerMode ? pager.getCurrent() : scrollList.getFirstVisiblePosition(),
+                currentUrls.size());
+    }
+
+    private void cycleMode() {
+        mode = (mode == MODE_PAGER) ? MODE_SCROLL : MODE_PAGER;
+        applyMode();
+        Toast.makeText(this, mode == MODE_PAGER ? "左右翻页模式" : "上下滚动模式",
+                Toast.LENGTH_SHORT).show();
+        restartAuto();
+    }
+
+    private void toggleRtl() {
+        if (pager == null) return;
+        rtl = !rtl;
+        pager.setRtl(rtl);
+        dirBtnText();
+        Toast.makeText(this, rtl ? "从右往左（RTL）" : "从左往右（LTR）", Toast.LENGTH_SHORT).show();
+    }
+
+    private void dirBtnText() {
+        if (dirBtn == null) return;
+        dirBtn.setText(rtl ? "→ 从右往左" : "→ 从左往右");
+    }
+
+    // ================================================================ 自动翻页
+
+    private void cycleAuto() {
+        if (autoBtn == null) return;
+        autoIdx = (autoIdx + 1) % AUTO_OPTIONS.length;
+        autoSeconds = AUTO_OPTIONS[autoIdx];
+        autoBtn.setText("⏱ 自动翻页 " + (autoSeconds == 0 ? "关" : autoSeconds + "s"));
+        restartAuto();
+    }
+
+    private void restartAuto() {
+        stopAuto();
+        if (autoSeconds <= 0) return;
+        autoTask = new Runnable() {
+            @Override
+            public void run() {
+                if (mode == MODE_PAGER) {
+                    if (pager.getCurrent() >= pager.getCount() - 1) {
+                        // 末页 → 下一章
+                        if (!gotoChapter(index + 1)) autoHandler.postDelayed(this, 1000);
+                        return;
+                    }
+                    pager.turn(1);
+                } else {
+                    int first = scrollList.getFirstVisiblePosition();
+                    if (first >= scrollAdapter.getCount() - 1) {
+                        if (!gotoChapter(index + 1)) autoHandler.postDelayed(this, 1000);
+                        return;
+                    }
+                    scrollList.smoothScrollToPosition(first + 1);
+                }
+                autoHandler.postDelayed(this, autoSeconds * 1000);
+            }
+        };
+        autoHandler.postDelayed(autoTask, autoSeconds * 1000);
+    }
+
+    private void stopAuto() {
+        if (autoTask != null) autoHandler.removeCallbacks(autoTask);
+    }
+
+    // ================================================================ 数据
+
+    /** 本地：扫描同一漫画下的所有章节目录 */
+    private void scanLocalChapters() {
+        try {
+            File cur = new File(localDir);
+            File parent = cur.getParentFile();
+            if (parent == null) return;
+            File[] subs = parent.listFiles();
+            if (subs == null) return;
+            List<File> dirs = new ArrayList<>();
+            for (File f : subs) if (f.isDirectory()) dirs.add(f);
+            Collections.sort(dirs, new Comparator<File>() {
+                public int compare(File a, File b) {
+                    return a.getName().compareTo(b.getName());
+                }
+            });
+            for (File f : dirs) localChapters.add(f.getName());
+            for (int i = 0; i < localChapters.size(); i++) {
+                if (localChapters.get(i).equals(cur.getName())) { index = i; break; }
+            }
+            if (comicName.isEmpty() && parent.getParentFile() != null) {
+                comicName = parent.getParentFile().getName();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void loadOnline(final int idx, final boolean restore) {
+        if (idx < 0 || idx >= uuids.size()) {
+            Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        index = idx;
+        final String chName = names.get(idx);
+        chapterName = chName;
+        titleView.setText(comicName.isEmpty() ? chName : comicName);
+        subTitleView.setText(chName + " · 加载中…");
+        currentUrls = new ArrayList<>();
+        applyMode();
+        net.execute(new Runnable() {
+            public void run() {
+                try {
+                    Api api = Prefs.getApi(ReaderActivity.this);
+                    final List<String> urls = api.chapterImages(pw, uuids.get(idx));
+                    ui.post(new Runnable() {
+                        public void run() {
+                            if (idx != index) return;  // 已切走
+                            resetPage = true;   // 新章节从第 1 页开始
+                            currentUrls = urls;
+                            applyMode();
+                            subTitleView.setText(chName + " · " + urls.size() + " 页");
+                            if (restore) restoreProgress(chName, urls.size());
+                            recordHistory(chName, 0, urls.size());
+                            restartAuto();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        public void run() {
+                            subTitleView.setText(chName + " · 加载失败：" + e.getMessage());
+                            Toast.makeText(ReaderActivity.this, "加载失败：" + e.getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void loadLocalChapter(final int idx, final boolean restore) {
+        if (idx < 0 || idx >= localChapters.size()) {
+            Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        index = idx;
+        final String chName = localChapters.get(idx);
+        chapterName = chName;
+        titleView.setText(comicName.isEmpty() ? chName : comicName);
+        subTitleView.setText(chName + " · 加载中…");
+        currentUrls = new ArrayList<>();
+        applyMode();
+        final File dir = new File(new File(Downloader.rootDir(this),
+                Downloader.safe(comicName)), Downloader.safe(chName));
+        net.execute(new Runnable() {
+            public void run() {
+                final List<String> urls = new ArrayList<>();
+                File[] fs = dir.listFiles();
+                if (fs != null) {
+                    Arrays.sort(fs);
+                    for (File f : fs) {
+                        String lf = f.getName().toLowerCase();
+                        if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")
+                                || lf.endsWith(".webp")) {
+                            urls.add("file:" + f.getAbsolutePath());
+                        }
+                    }
+                }
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (idx != index) return;
+                        resetPage = true;   // 新章节从第 1 页开始
+                        currentUrls = urls;
+                        applyMode();
+                        subTitleView.setText(chName + " · " + urls.size() + " 页");
+                        if (urls.isEmpty()) {
+                            Toast.makeText(ReaderActivity.this, "本地没有图片", Toast.LENGTH_SHORT).show();
+                        }
+                        if (restore) restoreProgress(chName, urls.size());
+                        recordHistory(chName, 0, urls.size());
+                        restartAuto();
+                    }
+                });
+            }
+        });
+    }
+
+    /** 切换章节：返回 false 表示已到边界 */
+    private boolean gotoChapter(int idx) {
+        stopAuto();
+        if (localDir != null) {
+            if (idx < 0 || idx >= localChapters.size()) {
+                Toast.makeText(this, "已经是" + (idx < 0 ? "第一章" : "最后一章"),
+                        Toast.LENGTH_SHORT).show();
+                return false;
+            }
+            saveProgressNow();
+            loadLocalChapter(idx, false);   // 切章从第 1 页开始
+            return true;
+        }
+        if (idx < 0) {
+            Toast.makeText(this, "已经是第一章", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        if (idx >= uuids.size()) {
+            Toast.makeText(this, "已经是最后一章", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        saveProgressNow();
+        loadOnline(idx, false);            // 切章从第 1 页开始
+        return true;
+    }
+
+    private void turnPage(int dir) {
+        if (mode == MODE_PAGER) {
+            pager.turn(dir);
+        } else {
+            int first = scrollList.getFirstVisiblePosition();
+            int target = first + dir;
+            if (target < 0 || target >= scrollAdapter.getCount()) return;
+            scrollList.smoothScrollToPosition(target);
+        }
+    }
+
+    // ================================================================ 进度与记录
+
     private void updateIndicator(int first, int total) {
+        // 注意：UI 尚未构建完时（滚动监听可能提前触发）不能访问控件
+        if (pageView == null || pageBar == null) return;
         if (total <= 0) {
             pageView.setText("0 / 0");
             pageBar.setProgress(0);
             return;
         }
-        pageView.setText((first + 1) + "/" + total);
-        pageBar.setProgress((int) ((first + 1) * 1000L / total));
-        TextView pos = (TextView) bottomBar.findViewWithTag("pos");
-        if (pos != null) pos.setText((first + 1) + " / " + total);
+        int p = Math.max(0, Math.min(first, total - 1));
+        pageView.setText((p + 1) + "/" + total);
+        pageBar.setProgress((int) ((p + 1) * 1000L / total));
+        if (posView != null) posView.setText((p + 1) + " / " + total);
     }
 
-    // ---------- 工具栏自动隐藏 ----------
+    private int currentPage() {
+        if (mode == MODE_PAGER) return pager.getCurrent();
+        return scrollList.getFirstVisiblePosition();
+    }
+
+    private void saveProgressNow() {
+        try {
+            if (comicName.isEmpty() || chapterName.isEmpty()) return;
+            int total = currentUrls.size();
+            if (total <= 0) return;
+            int page = Math.min(currentPage(), total - 1);
+            Prefs.saveProgress(this, comicName, chapterName, page, total);
+            recordHistory(chapterName, page, total);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void recordHistory(String ch, int page, int total) {
+        try {
+            LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, ch, page, total);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void restoreProgress(String chapter, int total) {
+        if (comicName.isEmpty() || chapter == null || total <= 0) return;
+        int page = Math.min(Prefs.progressPage(this, comicName, chapter), total - 1);
+        if (page > 0) {
+            final int p = page;
+            ui.post(new Runnable() {
+                public void run() {
+                    if (mode == MODE_PAGER) pager.setCurrent(p, false);
+                    else scrollList.setSelection(p);
+                    updateIndicator(p, currentUrls.size());
+                }
+            });
+        }
+    }
+
+    // ================================================================ 工具栏
+
     private void scheduleAutoHide() {
         if (hideTask != null) autoHide.removeCallbacks(hideTask);
         hideTask = new Runnable() {
+            @Override
             public void run() {
                 if (barsVisible) setBars(false);
             }
@@ -262,131 +634,38 @@ public class ReaderActivity extends Activity {
 
     private void toggleBars() {
         setBars(!barsVisible);
-        if (!barsVisible) {
-            if (hideTask != null) autoHide.removeCallbacks(hideTask);
-        } else {
-            scheduleAutoHide();
-        }
-    }
-
-    private void saveProgressNow() {
-        try {
-            if (comicName.isEmpty()) return;
-            String ch = localDir != null ? chapterName
-                    : (index < names.size() ? names.get(index) : "");
-            if (ch == null || ch.isEmpty()) return;
-            int total = adapter.getCount();
-            if (total <= 0) return;
-            int page = Math.min(list.getFirstVisiblePosition(), total - 1);
-            Prefs.saveProgress(this, comicName, ch, page, total);
-            LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, ch, page, total);
-        } catch (Exception ignored) {
-        }
+        if (barsVisible) scheduleAutoHide();
+        else if (hideTask != null) autoHide.removeCallbacks(hideTask);
     }
 
     @Override
     protected void onPause() {
         saveProgressNow();
+        stopAuto();
         super.onPause();
     }
 
-    // ---------- 在线 ----------
-    private void loadOnline(final int idx) {
-        if (idx < 0 || idx >= uuids.size()) {
-            Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        index = idx;
-        titleView.setText(comicName);
-        subTitleView.setText(names.get(idx));
-        adapter.setUrls(new ArrayList<String>());
-        net.execute(new Runnable() {
-            public void run() {
-                try {
-                    Api api = Prefs.getApi(ReaderActivity.this);
-                    final List<String> urls = api.chapterImages(pw, uuids.get(idx));
-                    ui.post(new Runnable() {
-                        public void run() {
-                            adapter.setUrls(urls);
-                            subTitleView.setText(names.get(idx) + " · " + urls.size() + " 页");
-                            updateIndicator(0, urls.size());
-                            restoreProgress(names.get(idx));
-                            LocalStore.recordHistory(ReaderActivity.this, comicName, nz(pw), coverUrl,
-                                    names.get(idx),
-                                    Prefs.progressPage(ReaderActivity.this, comicName, names.get(idx)),
-                                    urls.size());
-                        }
-                    });
-                } catch (final Exception e) {
-                    ui.post(new Runnable() {
-                        public void run() {
-                            Toast.makeText(ReaderActivity.this, "加载失败：" + e.getMessage(),
-                                    Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }
-            }
-        });
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (autoSeconds > 0) restartAuto();
     }
 
-    private void gotoChapter(int idx) {
-        if (localDir != null) { finish(); return; }
-        if (idx < 0) { Toast.makeText(this, "已经是第一章", Toast.LENGTH_SHORT).show(); return; }
-        if (idx >= uuids.size()) { Toast.makeText(this, "已经是最后一章", Toast.LENGTH_SHORT).show(); return; }
+    @Override
+    public void onBackPressed() {
         saveProgressNow();
-        loadOnline(idx);
+        super.onBackPressed();
     }
 
-    // ---------- 本地 ----------
-    private void loadLocal(String dir) {
-        File d = new File(dir);
-        if (chapterName.isEmpty()) chapterName = d.getName();
-        if (title == null) title = (comicName.isEmpty() ? nz(d.getParentFile().getName()) : comicName);
-        titleView.setText(comicName.isEmpty() ? nz(d.getParentFile().getName()) : comicName);
-        subTitleView.setText(chapterName);
-        File[] fs = d.listFiles();
-        List<String> urls = new ArrayList<>();
-        if (fs != null) {
-            Arrays.sort(fs);
-            for (File f : fs) {
-                String lf = f.getName().toLowerCase();
-                if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")
-                        || lf.endsWith(".webp")) {
-                    urls.add("file:" + f.getAbsolutePath());
-                }
-            }
-        }
-        adapter.setUrls(urls);
-        updateIndicator(0, urls.size());
-        if (urls.isEmpty()) Toast.makeText(this, "本地没有图片", Toast.LENGTH_SHORT).show();
-        restoreProgress(chapterName);
-        LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, chapterName,
-                Prefs.progressPage(this, comicName, chapterName), urls.size());
-    }
+    // ================================================================ 滚动模式适配器
 
-    private void restoreProgress(String chapter) {
-        if (comicName.isEmpty() || chapter == null) return;
-        int total = adapter.getCount();
-        if (total <= 0) return;
-        int page = Math.min(Prefs.progressPage(this, comicName, chapter), total - 1);
-        if (page > 0) {
-            final int p = page;
-            list.post(new Runnable() {
-                public void run() {
-                    list.setSelection(p);
-                    updateIndicator(p, adapter.getCount());
-                }
-            });
-        }
-    }
-
-    // ---------- 适配器：按原图比例铺满宽度 ----------
-    class PageAdapter extends BaseAdapter {
+    /** 连续滚动适配器（修复：不再用 findViewWithTag，避免 tag 被 URL 覆盖后取不到控件） */
+    class ScrollAdapter extends BaseAdapter {
         private final List<String> urls = new ArrayList<>();
 
         void setUrls(List<String> u) {
             urls.clear();
-            urls.addAll(u);
+            if (u != null) urls.addAll(u);
             notifyDataSetChanged();
         }
 
@@ -395,8 +674,8 @@ public class ReaderActivity extends Activity {
         public long getItemId(int i) { return i; }
 
         public View getView(int pos, View cv, ViewGroup parent) {
+            Holder h;
             FrameLayout wrap;
-            ImageView iv;
             if (cv == null) {
                 wrap = new FrameLayout(ReaderActivity.this);
                 wrap.setLayoutParams(new AbsListView.LayoutParams(
@@ -404,23 +683,35 @@ public class ReaderActivity extends Activity {
                 wrap.setPadding(0, 0, 0, Ui.dp(ReaderActivity.this, 4));
                 wrap.setBackgroundColor(BG);
 
-                iv = new ImageView(ReaderActivity.this);
+                ImageView iv = new ImageView(ReaderActivity.this);
                 iv.setAdjustViewBounds(true);
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 iv.setBackgroundColor(BG);
-                iv.setTag("img");
                 wrap.addView(iv, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                h = new Holder();
+                h.iv = iv;
+                wrap.setTag(h);
                 cv = wrap;
             } else {
                 wrap = (FrameLayout) cv;
+                h = (Holder) wrap.getTag();
+                if (h == null || h.iv == null) {   // 兜底：结构异常时重建
+                    return getView(pos, null, parent);
+                }
             }
-            iv = (ImageView) wrap.findViewWithTag("img");
-            String url = urls.get(pos);
-            iv.setTag(url);
-            iv.setImageDrawable(null);
-            ImgLoader.load(url, iv);
-            return cv;
+            if (pos < urls.size()) {
+                String url = urls.get(pos);
+                h.iv.setTag(url);
+                h.iv.setImageDrawable(null);
+                ImgLoader.load(url, h.iv);
+            }
+            return wrap;
         }
+    }
+
+    static class Holder {
+        ImageView iv;
     }
 }

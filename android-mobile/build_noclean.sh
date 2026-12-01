@@ -22,14 +22,23 @@ echo "==> 2/5 aapt2 link"
   --manifest AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 4 --version-name 1.3 \
+  --version-code 5 --version-name 1.4 \
   -o "$OUT/app-unsigned.apk" "$OUT/res.zip"
 
 echo "==> 3/5 javac"
 find src "$OUT/gen" -name "*.java" > "$OUT/sources.txt"
+JAVAC_LOG="$OUT/javac.log"
+set +e
 "$JAVA_BIN/javac.exe" -encoding UTF-8 -source 8 -target 8 \
   -bootclasspath "$PLATFORM" -classpath "$PLATFORM" \
-  -d "$OUT/classes" @"$OUT/sources.txt" 2>&1 | grep -viE "^note:|bootstrap class path" || true
+  -d "$OUT/classes" @"$OUT/sources.txt" > "$JAVAC_LOG" 2>&1
+JRC=$?
+set -e
+tail -30 "$JAVAC_LOG" | grep -viE "^note:|bootstrap class path|^$" || true
+if [ $JRC -ne 0 ]; then
+  echo "!! javac 编译失败(JRC=$JRC)，终止打包（避免产出缺类的坏 APK）"
+  exit 1
+fi
 echo "    class 文件: $(find "$OUT/classes" -name '*.class' | wc -l)"
 
 echo "==> 4/5 d8"
@@ -44,7 +53,7 @@ cp "$OUT/app-unsigned.apk" "$OUT/app-with-dex.apk"
 
 KS="keystore.jks"
 "$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:copymanga --key-pass pass:copymanga \
-  --out CopyMangaMobile_1.3.apk "$OUT/app-aligned.apk"
+  --out CopyMangaMobile_1.4.apk "$OUT/app-aligned.apk"
 
 echo "==> 完成"
-ls -la CopyMangaMobile_1.3.apk
+ls -la CopyMangaMobile_1.4.apk

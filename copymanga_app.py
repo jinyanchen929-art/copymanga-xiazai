@@ -152,14 +152,16 @@ def reading_history():
 
 
 def record_reading_history(comic_name, path_word, chapter, page, total, local=False):
-    """写入/更新一条阅读记录（同一漫画同一章只保留最新）"""
+    """写入/更新一条阅读记录。
+    规则：**每本漫画只保留最新一条**（换章只更新该条，不新增行）——
+    与手机端「阅读记录」栏保持一致。"""
     try:
         if not comic_name or not chapter:
             return
         items = reading_history()
         key = str(path_word or comic_name).strip()
         for i, x in enumerate(items):
-            if x.get("key") == key and x.get("chapter") == chapter:
+            if x.get("key") == key:
                 del items[i]
                 break
         items.insert(0, {
@@ -6448,7 +6450,12 @@ class App:
         self.lbl_fav_count.config(text=f"共 {len(favs)} 部")
 
         # 历史
-        hist = reading_history()
+        hist = []
+        seen = set()
+        for x in reading_history():          # 每本漫画只显示最新一条
+            if x.get("key") not in seen:
+                seen.add(x.get("key"))
+                hist.append(x)
         self._mine_hist_map = {}
         for iid in self.tree_myhist.get_children():
             self.tree_myhist.delete(iid)
@@ -6535,8 +6542,7 @@ class App:
         x = self._mine_hist_map.get(sel[0])
         if not x:
             return
-        items = [v for v in reading_history()
-                 if not (v.get("key") == x.get("key") and v.get("chapter") == x.get("chapter"))]
+        items = [v for v in reading_history() if v.get("key") != x.get("key")]
         _save_json_list(READING_HISTORY_FILE, items)
         self._refresh_mine_lists()
         self._status("已移除阅读记录")

@@ -271,30 +271,57 @@ public class ComicDetailActivity extends Activity {
     private void loadChapters() {
         net.execute(new Runnable() {
             public void run() {
+                Api api = Prefs.getApi(ComicDetailActivity.this);
+                // ① 先取默认分组：一次请求，尽快把章节列表点亮
+                List<Api.Chapter> main;
                 try {
-                    Api api = Prefs.getApi(ComicDetailActivity.this);
-                    final List<Api.Chapter> chs = api.chapters(pw);
-                    final Map<String, Integer> lm = new HashMap<>();
-                    for (Api.Chapter c : chs) {
-                        int n = countLocal(c);
-                        if (n > 0) lm.put(c.uuid, n);
-                    }
-                    ui.post(new Runnable() {
-                        public void run() {
-                            chapters.clear();
-                            chapters.addAll(chs);
-                            localMap.clear();
-                            localMap.putAll(lm);
-                            adapter.notifyDataSetChanged();
-                            statusLine.setText(chs.size() + " 章 · 点章节开始阅读或下载");
-                            updateExpandFoot();
-                        }
-                    });
+                    main = api.chaptersFast(pw);
                 } catch (final Exception e) {
                     final String m = String.valueOf(e.getMessage());
                     ui.post(new Runnable() {
                         public void run() { statusLine.setText("章节加载失败：" + m); }
                     });
+                    return;
+                }
+                final Map<String, Integer> lm = new HashMap<>();
+                for (Api.Chapter c : main) {
+                    int n = countLocal(c);
+                    if (n > 0) lm.put(c.uuid, n);
+                }
+                final List<Api.Chapter> first = main;
+                ui.post(new Runnable() {
+                    public void run() {
+                        chapters.clear();
+                        chapters.addAll(first);
+                        localMap.clear();
+                        localMap.putAll(lm);
+                        adapter.notifyDataSetChanged();
+                        statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
+                        updateExpandFoot();
+                    }
+                });
+
+                // ② 其余分组在后台补齐（不阻塞界面）
+                try {
+                    java.util.Set<String> seen = new java.util.HashSet<>();
+                    for (Api.Chapter c : first) seen.add(c.uuid);
+                    final List<Api.Chapter> extra = api.chaptersOtherGroups(pw, seen);
+                    if (extra.isEmpty()) return;
+                    final Map<String, Integer> lm2 = new HashMap<>();
+                    for (Api.Chapter c : extra) {
+                        int n = countLocal(c);
+                        if (n > 0) lm2.put(c.uuid, n);
+                    }
+                    ui.post(new Runnable() {
+                        public void run() {
+                            chapters.addAll(extra);
+                            localMap.putAll(lm2);
+                            adapter.notifyDataSetChanged();
+                            statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
+                            updateExpandFoot();
+                        }
+                    });
+                } catch (Exception ignored) {
                 }
             }
         });

@@ -3,7 +3,9 @@ package com.copymanga.mobile;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /** 本地收藏 / 阅读记录（纯本地，不需要登录，与桌面端 json 结构保持一致） */
@@ -91,17 +93,21 @@ public class LocalStore {
         return out;
     }
 
-    /** 记录/更新一条阅读记录（同一漫画同一章只保留最新一条） */
+    /** 记录/更新一条阅读记录。
+     *  规则：**每本漫画只保留最新一条**（同一漫画换章只更新该条，不新增行）。 */
     public static void recordHistory(android.content.Context c, String comic, String pathWord,
                                      String cover, String chapter, int page, int total) {
         if (comic == null || comic.isEmpty() || chapter == null || chapter.isEmpty()) return;
         List<Hist> list = history(c);
         for (int i = 0; i < list.size(); i++) {
             Hist h = list.get(i);
-            if (h.comic.equals(comic) && h.chapter.equals(chapter)) {
+            if (h.comic.equals(comic)) {
                 list.remove(i);
                 break;
             }
+        }
+        if (cover == null || cover.isEmpty()) {
+            cover = localCover(c, comic);
         }
         Hist h = new Hist();
         h.comic = comic;
@@ -136,7 +142,7 @@ public class LocalStore {
         List<Hist> list = history(c);
         JSONArray arr = new JSONArray();
         for (Hist x : list) {
-            if (x.comic.equals(comic) && x.chapter.equals(chapter)) continue;
+            if (x.comic.equals(comic)) continue;
             JSONObject o = new JSONObject();
             try {
                 o.put("comic", x.comic);
@@ -155,6 +161,32 @@ public class LocalStore {
 
     public static void clearHistory(android.content.Context c) {
         Prefs.putRaw(c, "read_history", "[]");
+    }
+
+    /** 本地漫画封面兜底：取下载目录中该漫画的第一章第一张图 */
+    public static String localCover(android.content.Context c, String comic) {
+        try {
+            File root = Downloader.rootDir(c);
+            File dir = new File(root, Downloader.safe(comic));
+            File[] chs = dir.listFiles();
+            if (chs == null) return "";
+            Arrays.sort(chs);
+            for (File ch : chs) {
+                if (!ch.isDirectory()) continue;
+                File[] imgs = ch.listFiles();
+                if (imgs == null) continue;
+                Arrays.sort(imgs);
+                for (File f : imgs) {
+                    String lf = f.getName().toLowerCase();
+                    if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")
+                            || lf.endsWith(".webp")) {
+                        return "file:" + f.getAbsolutePath();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     // ---------------- 序列化 ----------------
