@@ -74,6 +74,8 @@ public class Api {
             new Host("api.2025copy.com", "https://api.2025copy.com/api/v3", true, "1", "2025.08.15"),
             new Host("api.copy3000.com", "https://api.copy3000.com/api/v3", true, "1", "2025.08.15"),
             new Host("api.copymanga.info", "https://api.copymanga.info/api/v3", true, "1", "2025.08.15"),
+            // ---- mangacopy 系（與拷貝漫畫同源，Web API 兼容）----
+            new Host("api.mangacopy.com", "https://api.mangacopy.com/api/v3", true, "1", "2025.08.15"),
             // ---- App API (platform=3，Venera 风格签名) ----
             new Host("api.copy202601.com", "https://api.copy202601.com/api/v3", true, "3", "3.0.6"),
             new Host("api.manga2026.xyz", "https://api.manga2026.xyz/api/v3", true, "3", "3.0.6"),
@@ -81,13 +83,55 @@ public class Api {
             new Host("api.2024manga.com", "https://api.2024manga.com/api/v3", true, "3", "3.0.6")
     };
 
-    static final String UA = "COPY/3.0.0";
+    /** User-Agent —— 与桌面端 copymanga_app.py 完全一致（COPY/3.0.6）。
+     *  之前移动端用 COPY/3.0.0，部分 CDN/风控对版本号敏感，导致章节图加载失败。 */
+    static final String UA = "COPY/3.0.6";
     static final String VER = "2025.08.15";
     /** App API 的 HMAC 密钥（与桌面端 / venera 一致，Base64） */
     static final String HMAC_SECRET_B64 = "M2FmMDg1OTAzMTEwMzJlZmUwNjYwNTUwYTA1NjNhNTM=";
     /** App API 的固定 umstring */
     static final String UMSTRING = "b4c89ca4104ea9a97750314d791520ac";
     public static final int PAGE_SIZE = 20;
+
+    /** 站点 Referer —— 图片 CDN 会校验来源，缺失时可能返回 403/空图 */
+    public static final String REFERER = "https://www.copy20.com/";
+    /** 备用 Referer（mangacopy 系） */
+    public static final String REFERER_MC = "https://www.mangacopy.com/";
+
+    /** 最小请求间隔（毫秒）—— 防止高频请求触发服务端风控 */
+    private static final long MIN_INTERVAL_MS = 220;
+    /** 全局限流器：保证任意两个 API 请求之间至少间隔 MIN_INTERVAL_MS */
+    private static final Object RATE_LOCK = new Object();
+    private static long lastRequestAt = 0;
+
+    /** 请求间隔控制（限流 + 避免瞬时突发） */
+    private static void rateLimit() {
+        synchronized (RATE_LOCK) {
+            long now = System.currentTimeMillis();
+            long wait = MIN_INTERVAL_MS - (now - lastRequestAt);
+            if (wait > 0) {
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            lastRequestAt = System.currentTimeMillis();
+        }
+    }
+
+    /** 连续失败计数（用于熔断：连续失败过多时暂停） */
+    private static final java.util.concurrent.atomic.AtomicInteger FAIL_STREAK =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /** 熔断冷却：连续失败达阈值后，暂停一段时间再试 */
+    private static final java.util.concurrent.atomic.AtomicLong BREAK_UNTIL =
+            new java.util.concurrent.atomic.AtomicLong(0);
+
+    /** 失败后的退避时间（毫秒），随失败次数递增 */
+    private static long backoffMs(int attempt) {
+        return Math.min(4000L, 400L * (1L << Math.min(4, attempt)));
+    }
 
     private final String base;
     public final String hostName;
@@ -181,6 +225,10 @@ public class Api {
         c.setRequestProperty("User-Agent", UA);
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Encoding", "gzip");
+        // Referer：与桌面端保持一致，缺失时部分站点会拒绝
+        c.setRequestProperty("Referer", REFERER);
+        // 明确 keep-alive，复用连接减少 TLS 握手
+        c.setRequestProperty("Connection", "keep-alive");
         if (!isAppApi()) {
             c.setRequestProperty("platform", "1");
             c.setRequestProperty("version", appVersion);
@@ -209,7 +257,52 @@ public class Api {
         c.setRequestProperty("x-auth-signature", hmacSignature(tsStr));
     }
 
-    private JSONObject requestRaw(String baseUrl, String path) throws Exception {
+    /** 请求一次（带限流与重试）。maxRetry=0 表示不重试。 */
+    private JSONObject requestRaw(String baseUrl, String path, int maxRetry) throws Exception {
+        // 熔断冷却中 → 快速失败，避免继续打被封的接口
+        long brk = BREAK_UNTIL.get();
+        if (brk > System.currentTimeMillis()) {
+            throw new ApiError("触发风控，暂停请求中");
+        }
+        Exception last = null;
+        for (int attempt = 0; attempt <= maxRetry; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(backoffMs(attempt - 1));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            rateLimit();
+            try {
+                JSONObject r = requestOnce(baseUrl, path);
+                FAIL_STREAK.set(0);
+                return r;
+            } catch (ApiError ae) {
+                last = ae;
+                // 业务错误（210/403/404/code!=200）不重试：换域名/重试同样会被拦
+                if (ae.getMessage() != null && ae.getMessage().startsWith("风控")) {
+                    int st = FAIL_STREAK.incrementAndGet();
+                    if (st >= 3) {
+                        // 连续风控 → 熔断 30 秒，防止把封禁打得更死
+                        BREAK_UNTIL.set(System.currentTimeMillis() + 30000L);
+                        FAIL_STREAK.set(0);
+                    }
+                    throw ae;
+                }
+                if (attempt >= maxRetry) throw ae;
+            } catch (Exception e) {
+                last = e;
+                if (attempt >= maxRetry) break;
+            }
+        }
+        if (last instanceof ApiError) throw (ApiError) last;
+        throw last instanceof Exception ? (Exception) last
+                : new ApiError("请求失败");
+    }
+
+    /** 单次请求（不含重试） */
+    private JSONObject requestOnce(String baseUrl, String path) throws Exception {
         URL url = new URL(baseUrl + path);
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
         c.setRequestMethod("GET");
@@ -267,7 +360,7 @@ public class Api {
 
     /** 直接请求当前域名（不回调） */
     private JSONObject request(String path) throws Exception {
-        return requestRaw(base, path);
+        return requestRaw(base, path, 2);
     }
 
     /** 只测当前域名，不回退（测速时必须，否则测到的是别的域名） */
@@ -279,7 +372,7 @@ public class Api {
         List<Host> chain = noFallback ? fallbackChain().subList(0, 1) : fallbackChain();
         for (Host h : chain) {
             try {
-                return requestRaw(h.url, path);
+                return requestRaw(h.url, path, 1);
             } catch (Exception e) {
                 last = e;
             }
@@ -328,11 +421,11 @@ public class Api {
      * 手机端此前每次 disconnect() 都重新握手，这里改成成功后不关闭连接。
      */
     private JSONObject requestFast(String path) throws Exception {
-        if (noFallback) return requestRaw(base, path);
+        if (noFallback) return requestRaw(base, path, 2);
 
         long t0 = System.currentTimeMillis();
         try {
-            JSONObject r = requestRaw(base, path);
+            JSONObject r = requestRaw(base, path, 2);
             if (r != null) return r;
         } catch (ApiError ae) {
             // 明确的业务错误（210 风控 / 403 / 404 / code!=200）不重试：
@@ -354,7 +447,7 @@ public class Api {
             RACE_POOL.execute(new Runnable() {
                 public void run() {
                     try {
-                        JSONObject r = requestRaw(backup.url, path);
+                        JSONObject r = requestRaw(backup.url, path, 1);
                         if (r != null) okList.add(r);
                     } catch (Exception ignored) {
                     } finally {
@@ -576,6 +669,319 @@ public class Api {
             }
         }
         return out;
+    }
+
+    // ================================================================
+    // mangacopy.com 数据源（与拷贝漫画同源，网页 SSR 提供题材与列表）
+    // ================================================================
+
+    /** mangacopy 站点 */
+    private static final String MC_SITE = "https://www.mangacopy.com";
+
+    /** mangacopy 官方 Web API（支持完整分页/筛选，优于网页 SSR） */
+    private static final String MC_API_BASE = "https://api.mangacopy.com/api/v3";
+
+    /** mangacopy 题材清单缓存 */
+    private static final java.util.concurrent.atomic.AtomicReference<List<String[]>>
+            MC_THEMES = new java.util.concurrent.atomic.AtomicReference<List<String[]>>(null);
+
+    /**
+     * 获取 mangacopy 题材清单。
+     *
+     * 【v1.6】网页 /filter 页给出完整 64 个题材，但该页在部分网络下不稳定
+     * → 先用官方 API /h5/filterIndex/comic/tags 拿基础 20 个，
+     * 再尝试网页补齐剩余题材；两者合并去重。
+     * 返回 [题材名(path_word), 显示名] 的列表。
+     */
+    public List<String[]> mangacopyThemes() {
+        List<String[]> cached = MC_THEMES.get();
+        if (cached != null && !cached.isEmpty()) return cached;
+        final java.util.List<String[]> out = new ArrayList<String[]>();
+        final java.util.Set<String> seen = new java.util.HashSet<String>();
+
+        // ---- 1) 官方 API（快、稳，但只有 20 个）----
+        try {
+            JSONObject r = mangacopyApiTags();
+            JSONArray th = r.optJSONArray("theme");
+            if (th != null) {
+                for (int i = 0; i < th.length(); i++) {
+                    JSONObject o = th.optJSONObject(i);
+                    if (o == null) continue;
+                    String pw = o.optString("path_word", "");
+                    String label = o.optString("name", "");
+                    if (pw.isEmpty() || !seen.add(pw)) continue;
+                    out.add(new String[]{label.isEmpty() ? pw : label, pw});
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.w("CopyManga", "mangacopy API tags failed", e);
+        }
+
+        // ---- 2) 网页 /filter（补齐到 64 个）----
+        String html = fetchText(MC_SITE + "/filter", 15000);
+        if (html != null) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "href=\"/comics\\?theme=([a-z0-9_]+)\"[^>]*>\\s*([^<]{1,20})\\s*<")
+                    .matcher(html);
+            while (m.find()) {
+                String pw = m.group(1);
+                String label = m.group(2).trim();
+                if (pw.isEmpty() || !seen.add(pw)) continue;
+                out.add(new String[]{label.isEmpty() ? pw : label, pw});
+            }
+        }
+
+        if (!out.isEmpty()) MC_THEMES.set(out);
+        return out;
+    }
+
+    /** mangacopy 官方 API 题材清单 /h5/filterIndex/comic/tags?type=1 */
+    private JSONObject mangacopyApiTags() throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(
+                MC_API_BASE + "/h5/filterIndex/comic/tags?type=1").openConnection();
+        c.setRequestMethod("GET");
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(15000);
+        c.setRequestProperty("User-Agent", UA);
+        c.setRequestProperty("Accept", "application/json");
+        c.setRequestProperty("platform", "1");
+        c.setRequestProperty("version", "2025.08.15");
+        c.setRequestProperty("region", "1");
+        String body;
+        boolean ok = false;
+        try {
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
+            InputStream in = c.getInputStream();
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            body = readAll(in);
+            ok = true;
+        } catch (ApiError ae) {
+            throw ae;
+        } catch (Exception e) {
+            throw new ApiError("网络错误: " + e.getMessage());
+        } finally {
+            if (!ok && c != null) c.disconnect();
+        }
+        if (body == null || body.isEmpty()) throw new ApiError("空响应");
+        JSONObject data = new JSONObject(body);
+        if (data.optInt("code", 200) != 200) throw new ApiError("API code=" + data.optInt("code"));
+        JSONObject res = data.optJSONObject("results");
+        return res != null ? res : new JSONObject();
+    }
+
+    /**
+     * mangacopy 分类浏览。
+     *
+     * 【v1.6】优先走 mangacopy 官方 Web API（api.mangacopy.com/api/v3/comics），
+     * 支持 limit/offset/theme/ordering 完整分页与筛选；
+     * 失败时回退到网页 SSR（/comics 页面把数据放在
+     * <div class="exemptComic-box" total="N" list="[...]"> 的 list 属性里，
+     * 但 SSR 只提供首页 50 条，不支持翻页）。
+     */
+    public List<Comic> mangacopyBrowse(String theme, String ordering, int offset) throws Exception {
+        // ---- 优先：官方 Web API（分页正确）----
+        Exception apiErr = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+                try { Thread.sleep(400L * attempt); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            try {
+                List<Comic> r = mangacopyApiComics(theme, ordering, offset, 50);
+                if (r != null) return r;
+                break;   // 空列表是合法结果（末页越界），不重试
+            } catch (Exception e) {
+                apiErr = e;
+            }
+        }
+        android.util.Log.w("CopyManga", "mangacopy API failed, fallback to SSR", apiErr);
+
+        // ---- 回退：网页 SSR（仅首页 50 条）----
+        if (offset > 0) return new ArrayList<Comic>();   // SSR 拿不到第 2 页以后
+        StringBuilder url = new StringBuilder(MC_SITE + "/comics?");
+        if (theme != null && !theme.isEmpty()) url.append("theme=").append(theme).append('&');
+        if (ordering != null && !ordering.isEmpty()) url.append("ordering=").append(ordering);
+        String html = fetchText(url.toString(), 18000);
+        if (html == null) return new ArrayList<Comic>();
+
+        java.util.regex.Matcher mm = java.util.regex.Pattern.compile(
+                "exemptComic-box([^>]*)").matcher(html);
+        if (!mm.find()) return new ArrayList<Comic>();
+        String attrs = mm.group(1);
+        java.util.regex.Matcher lm = java.util.regex.Pattern.compile(
+                "list=\"([^\"]+)\"").matcher(attrs);
+        if (!lm.find()) return new ArrayList<Comic>();
+
+        String raw = htmlUnescape(lm.group(1));
+        String json = pyLiteralToJson(raw);
+        if (json == null) return new ArrayList<Comic>();
+        JSONArray arr = new JSONArray(json);
+        List<Comic> out = new ArrayList<Comic>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            Comic cm = new Comic();
+            cm.name = o.optString("name", "");
+            cm.pathWord = o.optString("path_word", "");
+            cm.cover = o.optString("cover", "");
+            cm.author = joinArr(o.optJSONArray("author"));
+            cm.status = o.optString("status", "");
+            if (cm.name.isEmpty() || cm.pathWord.isEmpty()) continue;
+            out.add(cm);
+        }
+        return out;
+    }
+
+    /**
+     * 通过 mangacopy 官方 Web API 取分类列表（支持完整分页/筛选）。
+     * 端点: https://api.mangacopy.com/api/v3/comics
+     */
+    private List<Comic> mangacopyApiComics(String theme, String ordering, int offset, int limit)
+            throws Exception {
+        StringBuilder sb = new StringBuilder(MC_API_BASE + "/comics?limit=" + limit
+                + "&offset=" + offset);
+        if (theme != null && !theme.isEmpty()) sb.append("&theme=").append(theme);
+        if (ordering != null && !ordering.isEmpty()) sb.append("&ordering=").append(ordering);
+
+        HttpURLConnection c = (HttpURLConnection) new URL(sb.toString()).openConnection();
+        c.setRequestMethod("GET");
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(15000);
+        c.setRequestProperty("User-Agent", UA);
+        c.setRequestProperty("Accept", "application/json");
+        c.setRequestProperty("platform", "1");
+        c.setRequestProperty("version", "2025.08.15");
+        c.setRequestProperty("region", "1");
+        String body;
+        boolean ok = false;
+        try {
+            int code = c.getResponseCode();
+            if (code == 210) throw new ApiError("风控拦截(210)");
+            if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
+            InputStream in = c.getInputStream();
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            body = readAll(in);
+            ok = true;
+        } catch (ApiError ae) {
+            throw ae;
+        } catch (Exception e) {
+            throw new ApiError("网络错误: " + e.getMessage());
+        } finally {
+            if (!ok && c != null) c.disconnect();
+        }
+        if (body == null || body.isEmpty()) throw new ApiError("空响应");
+        if (body.trim().startsWith("<")) throw new ApiError("返回HTML(非API)");
+        JSONObject data = new JSONObject(body);
+        int code = data.optInt("code", 200);
+        if (code != 200) {
+            if (code == 210) throw new ApiError("风控拦截(210)");
+            throw new ApiError("API code=" + code);
+        }
+        JSONObject results = data.optJSONObject("results");
+        if (results == null) return new ArrayList<Comic>();
+        JSONArray arr = results.optJSONArray("list");
+        if (arr == null) return new ArrayList<Comic>();
+        List<Comic> out = new ArrayList<Comic>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            Comic cm = new Comic();
+            cm.name = o.optString("name", "");
+            cm.pathWord = o.optString("path_word", "");
+            cm.cover = o.optString("cover", "");
+            cm.author = joinArr(o.optJSONArray("author"));
+            cm.status = o.optString("status", "");
+            if (cm.name.isEmpty() || cm.pathWord.isEmpty()) continue;
+            out.add(cm);
+        }
+        return out;
+    }
+
+    /** HTML 实体反转义（&#x27; &#39; &amp; &quot; 等） */
+    private static String htmlUnescape(String s) {
+        if (s == null) return "";
+        return s.replace("&#x27;", "'").replace("&#39;", "'")
+                .replace("&#x2F;", "/").replace("&#x3D;", "=")
+                .replace("&quot;", "\"").replace("&lt;", "<")
+                .replace("&gt;", ">").replace("&nbsp;", " ")
+                .replace("&amp;", "&");
+    }
+
+    /**
+     * Python 字面量 → 标准 JSON。
+     * mangacopy 的 list 属性是 Python repr（单引号），但实测不含双引号与反斜杠，
+     * 因此可以安全地把「字符串外的单引号」换成双引号。
+     */
+    private static String pyLiteralToJson(String s) {
+        if (s == null || s.isEmpty()) return null;
+        if (s.indexOf('"') >= 0) {
+            // 含双引号 → 保守处理：只替换作为定界符的单引号
+            try {
+                return pyLiteralToJsonSafe(s);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        boolean inStr = false;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '\'') {
+                sb.append('"');
+                inStr = !inStr;
+            } else if (ch == '"' && !inStr) {
+                // 不该出现的裸双引号 → 转义
+                sb.append("\\\"");
+            } else {
+                sb.append(ch);
+            }
+        }
+        if (inStr) return null;   // 引号不配对 → 放弃
+        return sb.toString();
+    }
+
+    /** 含双引号时的安全转换：逐字符扫描，区分字符串内外 */
+    private static String pyLiteralToJsonSafe(String s) throws Exception {
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        boolean inStr = false;
+        char quote = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (!inStr) {
+                if (ch == '\'' || ch == '"') {
+                    inStr = true;
+                    quote = ch;
+                    sb.append('"');
+                } else {
+                    sb.append(ch);
+                }
+            } else {
+                if (ch == '\\') {
+                    // 转义序列：原样保留，但把 \' 统一为 '
+                    if (i + 1 < s.length()) {
+                        char nx = s.charAt(i + 1);
+                        if (nx == '\'') {
+                            sb.append("'");
+                            i++;
+                            continue;
+                        }
+                        sb.append(ch).append(nx);
+                        i++;
+                        continue;
+                    }
+                    sb.append(ch);
+                } else if (ch == quote) {
+                    inStr = false;
+                    sb.append('"');
+                } else {
+                    sb.append(ch);
+                }
+            }
+        }
+        if (inStr) throw new IllegalArgumentException("引号不配对");
+        return sb.toString();
     }
 
     /** 分类浏览：ordering / theme / top 与桌面端一致 */

@@ -42,8 +42,8 @@ public class ReaderActivity extends Activity {
     private static final int BG = 0xFF0D0D12;
     private static final int PANEL = 0xE61C1C26;
 
-    private static final int MODE_PAGER = 0;
-    private static final int MODE_SCROLL = 1;
+    private static final int MODE_PAGER = Prefs.MODE_PAGER;
+    private static final int MODE_SCROLL = Prefs.MODE_SCROLL;
 
     private final ExecutorService net = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -94,7 +94,9 @@ public class ReaderActivity extends Activity {
         ArrayList<String> u1 = i.getStringArrayListExtra("chapter_uuids");
         if (n1 != null) names = n1;
         if (u1 != null) uuids = u1;
-        mode = i.getIntExtra("mode", MODE_PAGER);
+        // 阅读模式：intent 指定优先，否则用全局设置（设置页切换后对所有页面生效）
+        mode = i.hasExtra("mode") ? i.getIntExtra("mode", Prefs.MODE_PAGER)
+                : Prefs.readerMode(this);
 
         buildUi();
         if (localDir != null) {
@@ -358,6 +360,8 @@ public class ReaderActivity extends Activity {
 
     private void cycleMode() {
         mode = (mode == MODE_PAGER) ? MODE_SCROLL : MODE_PAGER;
+        // 写入全局设置 → 对所有页面生效（下次打开阅读器直接用该模式）
+        Prefs.setReaderMode(this, mode);
         applyMode();
         Toast.makeText(this, mode == MODE_PAGER ? "左右翻页模式" : "上下滚动模式",
                 Toast.LENGTH_SHORT).show();

@@ -82,6 +82,7 @@ public class PagerView extends ViewGroup {
         for (ImageView v : pages) removeView(v);
         pages.clear();
         pageUrls.clear();
+        loadedUrls.clear();
         cur = 0;
         offset = 0;
         ignoreUntil = android.os.SystemClock.uptimeMillis() + 700;
@@ -100,23 +101,29 @@ public class PagerView extends ViewGroup {
         notifyPage();
     }
 
+    /** 每个 ImageView 当前已加载的 URL（与 ImageView 的 tag 分开，避免互相覆盖） */
+    private final ArrayList<String> loadedUrls = new ArrayList<>();
+
     /** 懒加载：只加载当前页 ±PRELOAD 的图片，其余释放 */
     private void updateWindow() {
         int n = pages.size();
         int from = Math.max(0, cur - PRELOAD);
         int to = Math.min(n - 1, cur + PRELOAD);
+        while (loadedUrls.size() < n) loadedUrls.add(null);
         for (int i = 0; i < n; i++) {
             ImageView v = pages.get(i);
             String url = i < pageUrls.size() ? pageUrls.get(i) : null;
             boolean need = i >= from && i <= to && url != null && !url.isEmpty();
+            String loaded = loadedUrls.get(i);
             if (need) {
-                if (!url.equals(v.getTag())) {
-                    v.setTag(url);
+                if (!url.equals(loaded)) {
+                    loadedUrls.set(i, url);
                     v.setImageDrawable(null);
                     ImgLoader.load(url, v);
                 }
-            } else if (v.getTag() != null) {
-                v.setTag(null);
+            } else if (loaded != null) {
+                // 窗口外的页释放内存（但保留 loadedUrls 记录，回滑时能重新取到）
+                loadedUrls.set(i, null);
                 v.setImageDrawable(null);
             }
         }
@@ -292,6 +299,8 @@ public class PagerView extends ViewGroup {
                 cur = t;
                 offset = 0;
                 layoutPages();
+                // 【关键】必须重新加载新页图片，否则整屏黑（此前遗漏导致黑屏）
+                updateWindow();
                 notifyPage();
             }
         });

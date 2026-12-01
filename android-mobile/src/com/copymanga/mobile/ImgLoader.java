@@ -130,21 +130,54 @@ public class ImgLoader {
         });
     }
 
+    /** 浏览器 UA —— 图片 CDN 对非浏览器 UA 可能更严格，作为兜底重试用 */
+    private static final String BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+
+    /**
+     * 下载图片。
+     * 三种请求头依次尝试（与桌面端"多套头重试"策略一致）：
+     *   1) App UA + Referer（与桌面端图片头一致）
+     *   2) App UA + mangacopy Referer
+     *   3) 浏览器 UA（CDN 严格时兜底）
+     * 之前只用一套头且缺 Accept，CDN 直接返回空/403 → 手机端表现为"图片加载不出来"。
+     */
     private static Bitmap download(String url, File cacheFile, int reqWidth) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(20000);
-        c.setRequestProperty("User-Agent", Api.UA);
-        c.setRequestProperty("Referer", "https://www.copy20.com/");
-        if (c.getResponseCode() != 200) return null;
-        InputStream in = c.getInputStream();
-        FileOutputStream out = new FileOutputStream(cacheFile);
-        byte[] buf = new byte[16384];
-        int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        out.close();
-        in.close();
-        c.disconnect();
-        return decodeSampled(cacheFile.getAbsolutePath(), reqWidth);
+        String[][] headerSets = {
+                {Api.UA, Api.REFERER, "image/webp,image/*,*/*"},
+                {Api.UA, Api.REFERER_MC, "image/webp,image/*,*/*"},
+                {BROWSER_UA, Api.REFERER, "image/avif,image/webp,image/*,*/*;q=0.8"},
+        };
+        for (String[] hs : headerSets) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(url).openConnection();
+                c.setConnectTimeout(12000);
+                c.setReadTimeout(25000);
+                c.setRequestProperty("User-Agent", hs[0]);
+                c.setRequestProperty("Referer", hs[1]);
+                c.setRequestProperty("Accept", hs[2]);
+                if (c.getResponseCode() != 200) continue;
+                InputStream in = c.getInputStream();
+                FileOutputStream out = new FileOutputStream(cacheFile);
+                byte[] buf = new byte[16384];
+                int n;
+                long total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    total += n;
+                }
+                out.close();
+                in.close();
+                if (total <= 0) continue;      // 空响应 → 换下一套头
+                return decodeSampled(cacheFile.getAbsolutePath(), reqWidth);
+            } catch (Exception e) {
+                // 换下一套头重试
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        return null;
     }
 }

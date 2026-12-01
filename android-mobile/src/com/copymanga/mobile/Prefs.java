@@ -168,6 +168,20 @@ public class Prefs {
         return total > 0 && progressPage(c, comic, chapter) >= total - 1;
     }
 
+    // ---------- 阅读模式（全局配置，两端通用） ----------
+    /** 阅读模式：0=左右翻页  1=上下滚动 */
+    public static final int MODE_PAGER = 0;
+    public static final int MODE_SCROLL = 1;
+
+    /** 全局阅读模式（设置页可切换，对所有页面生效） */
+    public static int readerMode(Context c) {
+        return sp(c).getInt("reader_mode", MODE_PAGER);
+    }
+
+    public static void setReaderMode(Context c, int mode) {
+        sp(c).edit().putInt("reader_mode", mode == MODE_SCROLL ? MODE_SCROLL : MODE_PAGER).apply();
+    }
+
     // ---------- 下载并发数 ----------
     /** 并发下载任务数（1-8，默认 3） */
     public static int concurrentDownloads(Context c) {

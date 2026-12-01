@@ -226,6 +226,8 @@ API_OPTIONS = {
     "api.copy2000.online": {"url": "https://api.copy2000.online/api/v3", "version": "3.0.6",     "platform": "3", "app_ver": "3.0.6"},
     "api.2024manga.com":   {"url": "https://api.2024manga.com/api/v3",   "version": "3.0.6",     "platform": "3", "app_ver": "3.0.6"},
     "api.copymanga.info":  {"url": "https://api.copymanga.info/api/v3",  "version": "2025.08.15", "platform": "1", "app_ver": "3.0.0"},
+    # mangacopy 系（與拷貝漫畫同源，Web API 完全兼容）
+    "api.mangacopy.com":   {"url": "https://api.mangacopy.com/api/v3",   "version": "2025.08.15", "platform": "1", "app_ver": "3.0.6"},
 }
 DEFAULT_API_NAME = "api.copy4000.com"
 DEFAULT_API_BASE = API_OPTIONS[DEFAULT_API_NAME]["url"]
@@ -246,10 +248,51 @@ _FALLBACK_BASE_URLS = [
     "https://api.manga2026.xyz/api/v3",
     "https://api.copy202601.com/api/v3",
     "https://api.copymanga.info/api/v3",
+    "https://api.mangacopy.com/api/v3",
 ]
 
 # Network2 endpoint — 动态获取最新 API 域名
 NETWORK2_URL = "https://api.copy-manga.com/api/v3/system/network2?platform=3"
+
+# ==== 请求稳定性（限流 + 熔断） ====
+# 最小请求间隔（秒）—— 避免高频请求触发服务端风控
+MIN_REQUEST_INTERVAL = 0.22
+# 连续风控达到该次数 → 熔断
+RATE_LIMIT_STREAK_THRESHOLD = 3
+# 熔断持续时间（秒）
+RATE_LIMIT_BREAK_SECONDS = 30
+
+_rate_state = {"last": 0.0, "streak": 0, "break_until": 0.0}
+_rate_lock = threading.Lock()
+
+
+def _global_rate_limit():
+    """全局限流：保证任意两个 API 请求之间的最小间隔。"""
+    with _rate_lock:
+        now = time.time()
+        if now < _rate_state["break_until"]:
+            wait = _rate_state["break_until"] - now
+            if wait > 0:
+                time.sleep(min(wait, RATE_LIMIT_BREAK_SECONDS))
+        d = now - _rate_state["last"]
+        if d < MIN_REQUEST_INTERVAL:
+            time.sleep(MIN_REQUEST_INTERVAL - d)
+        _rate_state["last"] = time.time()
+
+
+def _note_rate_limit():
+    """记录一次风控；连续多次则熔断。"""
+    with _rate_lock:
+        _rate_state["streak"] += 1
+        if _rate_state["streak"] >= RATE_LIMIT_STREAK_THRESHOLD:
+            _rate_state["break_until"] = time.time() + RATE_LIMIT_BREAK_SECONDS
+            _rate_state["streak"] = 0
+
+
+def _clear_rate_limit():
+    """成功一次 → 清零风控计数。"""
+    with _rate_lock:
+        _rate_state["streak"] = 0
 
 # ==== Venera-style 认证常量 ====
 PLATFORM  = "3"
@@ -1194,45 +1237,166 @@ def field_first(item, key, sub="label", dft="???"):
 # ============================================================
 # Image Download Helper (curl Schannel TLS bypass for CDNs)
 # ============================================================
+
+# 【v1.6 网络容错】curl 执行策略
+#   本机通常配置了本地代理（HTTP_PROXY/HTTPS_PROXY，常见 127.0.0.1:7897）。
+#   实测两链路各有限制：
+#     * 直连（--noproxy "*"）：部分站点 TLS 握手直接失败（curl rc=35）
+#     * 走代理：部分 CDN 也会 TLS 失败（rc=35）
+#   因此统一策略：先直连，失败后自动改走代理重试；再失败则反向再试一次。
+#   每个 URL 记住所「可用链路」，后续请求直接走该链路，避免重复失败开销。
+
+_CURL_ROUTE_CACHE = {}          # url -> "direct" | "proxy"
+_CURL_ROUTE_LOCK = threading.Lock()
+
+# 本机是否配置了系统代理（HTTP_PROXY/HTTPS_PROXY）
+_HAS_ENV_PROXY = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+                      or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
+
+# curl 返回码含义（部分）
+_CURL_NET_RC = {6, 7, 28, 35, 52, 55, 56, 58, 60, 77, 83, 35}
+
+
+def _curl_routes(url):
+    """返回该 URL 的候选链路顺序（按上次成功结果优先）。"""
+    with _CURL_ROUTE_LOCK:
+        preferred = _CURL_ROUTE_CACHE.get(url)
+    if preferred == "proxy":
+        return (("proxy", True), ("direct", False))
+    if preferred == "direct":
+        return (("direct", False), ("proxy", True))
+    # 首次访问：
+    #   若本机配置了代理（HTTP_PROXY/HTTPS_PROXY），代理是主链路 —— 直连往往
+    #   会被中间设备重置（实测 rc=35 TLS 握手失败），优先代理可省一次失败往返。
+    #   没有代理配置时直连优先。
+    if _HAS_ENV_PROXY:
+        return (("proxy", True), ("direct", False))
+    return (("direct", False), ("proxy", True))
+
+
+def _curl_remember_route(url, route):
+    with _CURL_ROUTE_LOCK:
+        _CURL_ROUTE_CACHE[url] = route
+
+
+def _curl_build(cmd, use_proxy):
+    """按链路生成 curl 参数：
+       直连 -> 加 --noproxy "*"；走代理 -> 去掉 --noproxy 让 curl 读环境变量。"""
+    base = list(cmd)
+    has_noproxy = "--noproxy" in base
+    if use_proxy:
+        if has_noproxy:
+            i = base.index("--noproxy")
+            del base[i:i + 2]
+        return base
+    if not has_noproxy:
+        # 插到 curl 可执行文件之后、其它参数之前
+        base.insert(1, "--noproxy")
+        base.insert(2, "*")
+    return base
+
+
+def _curl_run(cmd, url, timeout=30, binary=False, want_http=False, tries_per_route=3):
+    """执行 curl，自动在「直连 / 代理」两条链路间回退。
+
+    【v1.6】同一条链路内部也做重试（默认 2 次，指数退避）——
+    实测这些站点的 TLS 握手失败是间歇性的（rc=35），同链路重试即可恢复。
+
+    返回 (ok, stdout, http_code)
+      ok=False 表示所有链路都失败（网络层问题）
+    """
+    last_err = ""
+    for route, use_proxy in _curl_routes(url):
+        c = _curl_build(cmd, use_proxy)
+        for attempt in range(tries_per_route):
+            if attempt:
+                time.sleep(0.35 * attempt)
+            try:
+                if binary:
+                    result = subprocess.run(c, capture_output=True, text=False,
+                                            timeout=timeout,
+                                            creationflags=subprocess.CREATE_NO_WINDOW)
+                    out = result.stdout or b""
+                    err = (result.stderr or b"").decode("utf-8", "replace")
+                else:
+                    result = subprocess.run(c, capture_output=True, text=True,
+                                            encoding='utf-8', errors='replace',
+                                            timeout=timeout,
+                                            creationflags=subprocess.CREATE_NO_WINDOW)
+                    out = result.stdout or ""
+                    err = result.stderr or ""
+            except subprocess.TimeoutExpired:
+                last_err = "timeout"
+                continue
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                continue
+
+            rc = result.returncode
+            if want_http:
+                # curl -w "\n%{http_code}" 已在 stdout 末尾附加状态码
+                if binary:
+                    ok = rc == 0 and len(out) > 0
+                    return ok, out, 0
+                text = out.strip()
+                if not text:
+                    last_err = f"empty (rc={rc})"
+                    continue
+                lines = text.rsplit("\n", 1)
+                if len(lines) == 2 and lines[1].isdigit():
+                    body, code = lines[0], int(lines[1])
+                else:
+                    body, code = text, 0
+                # http=000 / 5xx 视为网络层问题 → 同链路重试
+                if code == 0 or code >= 500:
+                    last_err = f"http={code} rc={rc}"
+                    continue
+                _curl_remember_route(url, route)
+                return True, body, code
+
+            if rc != 0:
+                last_err = f"rc={rc} {err.strip()[:120]}"
+                continue
+            _curl_remember_route(url, route)
+            return True, out, 0
+    return False, last_err, 0
+
+
 def _curl_download(url, save_path, timeout=60):
     """使用 Windows 原生 curl.exe 下载图片到本地文件。
     Python requests 的 OpenSSL 无法连接某些 CDN（如 sh.mangafunb.fun），
     而 curl.exe 使用 Windows Schannel TLS 可以正常连接。
+    自动在直连/代理链路间回退。
     返回 True 表示成功，False 表示失败。"""
     if not _HAS_CURL:
         return False
-    cmd = [_CURL_EXE, "--noproxy", "*", "-s", "-L",
+    cmd = [_CURL_EXE, "-s", "-L",
            "--connect-timeout", "8",
            "-H", f"User-Agent: {UA}",
            "-H", "Referer: https://www.copy4000.com/",
            "-o", save_path, url]
+    ok, _, _ = _curl_run(cmd, url, timeout=timeout)
+    if not ok:
+        return False
     try:
-        result = subprocess.run(cmd, capture_output=True, text=False,
-                               timeout=timeout,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
-        return result.returncode == 0 and os.path.exists(save_path) and os.path.getsize(save_path) > 0
+        return os.path.exists(save_path) and os.path.getsize(save_path) > 0
     except Exception:
         return False
 
 def _curl_download_bytes(url, timeout=60):
     """使用 curl.exe 下载图片并返回 bytes 内容（用于阅读器内存缓存）。
-    返回 bytes 或 None。"""
+    自动在直连/代理链路间回退。返回 bytes 或 None。"""
     if not _HAS_CURL:
         return None
-    cmd = [_CURL_EXE, "--noproxy", "*", "-s", "-L",
+    cmd = [_CURL_EXE, "-s", "-L",
            "--connect-timeout", "8",
            "-H", f"User-Agent: {UA}",
            "-H", "Referer: https://www.copy4000.com/",
            url]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=False,
-                               timeout=timeout,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode == 0 and result.stdout and len(result.stdout) > 100:
-            return result.stdout
-        return None
-    except Exception:
-        return None
+    ok, out, _ = _curl_run(cmd, url, timeout=timeout, binary=True)
+    if ok and out and len(out) > 100:
+        return out
+    return None
 
 
 # ============================================================
@@ -1320,11 +1484,15 @@ class API:
     
     # ---- Schannel curl HTTP 核心 ----
     def _rate(self):
-        d = time.time() - self._last
-        if d < 0.3:
-            time.sleep(0.3 - d)
-        self._last = time.time()
+        """限流（走全局状态，多个 Api 实例共享节流）。"""
+        _global_rate_limit()
     
+    def _note_rate_limit(self):
+        _note_rate_limit()
+
+    def _clear_rate_limit(self):
+        _clear_rate_limit()
+
     def _auth_headers(self):
         """生成认证头部。
         Web API (platform=1): 简单 Token 认证，无需 HMAC 签名
@@ -1409,27 +1577,13 @@ class API:
             cmd.append(url)
             
             try:
-                result = subprocess.run(cmd, capture_output=True, text=True,
-                                       encoding='utf-8', errors='replace',
-                                       timeout=timeout,
-                                       creationflags=subprocess.CREATE_NO_WINDOW)
-                output = (result.stdout or "").strip()
-                
-                if not output:
-                    # HTTP 000 = curl 连接失败
-                    err_stderr = (result.stderr or "").strip()
+                # 【v1.6】统一走 _curl_run：直连失败自动切代理，代理失败再切回直连，
+                #   并按 URL 记住可用链路，避免每次都重复失败开销。
+                ok, resp_body, http_code = _curl_run(cmd, url, timeout=timeout, want_http=True)
+                if not ok:
                     host = urllib.parse.urlparse(url).netloc
                     raise Exception(f"连接失败: {host} 不可达\n(可尝试切换 API 域名)")
-                
-                # 分离 HTTP 状态码（最后一行）
-                lines = output.rsplit("\n", 1)
-                if len(lines) == 2 and lines[1].isdigit():
-                    resp_body = lines[0]
-                    http_code = int(lines[1])
-                else:
-                    resp_body = output
-                    http_code = 0
-                
+
                 if not resp_body:
                     raise Exception(f"Empty response body (HTTP {http_code})")
 
@@ -1468,32 +1622,487 @@ class API:
     def post(self, path, **kw):
         return self._curl("POST", path, **kw)
 
+    # ---- 代理容错 ----
+    # 本机若配置了本地代理（127.0.0.1:7897 之类），代理挂掉时 requests
+    # 会超时或 TLS 握手失败，而 curl 不受影响 → 表现为"某些域名加载不出来"。
+    # 这里做一次"代理失败 → 直接连接"的兜底。
+    _direct_session = None
+
+    @classmethod
+    def _get_direct_session(cls):
+        """不使用任何代理的 Session（绕过系统 http_proxy 环境变量）"""
+        if cls._direct_session is None:
+            s = requests.Session()
+            s.trust_env = False          # 忽略 HTTP_PROXY/HTTPS_PROXY 环境变量
+            s.headers.update({
+                'User-Agent': UA,
+                'Accept': 'application/json',
+                'Connection': 'keep-alive',
+            })
+            cls._direct_session = s
+        return cls._direct_session
+
+    @staticmethod
+    def _is_proxy_error(exc):
+        """判断异常是否由代理/连接层引起（值得直连重试）"""
+        name = type(exc).__name__
+        if name in ('ProxyError', 'ConnectTimeout', 'ReadTimeout', 'ConnectionError',
+                    'SSLError', 'Timeout', 'ReadTimeoutError', 'ConnectTimeoutError',
+                    'ProtocolError', 'NewConnectionError', 'MaxRetryError'):
+            return True
+        msg = str(exc).lower()
+        return ('proxy' in msg or 'timed out' in msg or 'handshake' in msg
+                or 'connection refused' in msg or 'reset by peer' in msg)
+
     def _session_get(self, url, params=None, timeout=12):
         """使用 requests.Session 发送 GET 请求（绕过 curl.exe 的 TLS 指纹检测）。
-        返回解析后的 JSON dict，失败时返回 None 或抛出异常。"""
+        返回解析后的 JSON dict，失败时返回 None 或抛出异常。
+
+        【v1.6 稳定性】加入：
+        - 最小请求间隔（限流），避免高频请求触发服务端风控
+        - 网络类异常自动重试（指数退避）；业务错误（210/403/code!=200）不重试
+        - 熔断：连续风控达阈值后暂停一段时间，避免把封禁打得更死
+        """
         auth = self._auth_headers()
         h = {'User-Agent': UA, 'Accept': 'application/json'}
         h.update(auth)
-        try:
-            r = self._session.get(url, params=params, headers=h, timeout=timeout)
-            if r.status_code == 200:
-                data = r.json()
-                code = data.get("code") if isinstance(data, dict) else None
-                if code and code != 200:
-                    if code == 210:
-                        raise _RateLimitError(f"Session 210 on {url[:60]}")
+        # Referer 与移动端保持一致（部分站点缺失时拒绝）
+        h.setdefault('Referer', 'https://www.copy20.com/')
+
+        last_exc = None
+        for attempt in range(3):        # 最多 3 次（1 次原始 + 2 次重试）
+            if attempt:
+                # 指数退避：0.4s / 0.8s
+                time.sleep(0.4 * (2 ** (attempt - 1)))
+            self._rate()               # 限流：保证请求间隔
+            try:
+                try:
+                    r = self._session.get(url, params=params, headers=h, timeout=timeout)
+                except Exception as e:
+                    # 代理/连接层异常 → 绕过代理直连重试一次
+                    if not API._is_proxy_error(e):
+                        raise
+                    r = API._get_direct_session().get(
+                        url, params=params, headers=h, timeout=timeout)
+                if r.status_code == 200:
+                    data = r.json()
+                    code = data.get("code") if isinstance(data, dict) else None
+                    if code and code != 200:
+                        if code == 210:
+                            self._note_rate_limit()
+                            raise _RateLimitError(f"Session 210 on {url[:60]}")
+                        return None
+                    self._clear_rate_limit()
+                    results = data.get("results", data) if isinstance(data, dict) else data
+                    return results
+                elif r.status_code == 210:
+                    self._note_rate_limit()
+                    raise _RateLimitError(f"Session 210 on {url[:60]}")
+                elif r.status_code in (403, 429):
+                    # 明确被拒 → 不重试
                     return None
-                results = data.get("results", data) if isinstance(data, dict) else data
-                return results
-            elif r.status_code == 210:
-                raise _RateLimitError(f"Session 210 on {url[:60]}")
-            return None
-        except (_RateLimitError, _HtmlResponseError):
-            raise
-        except Exception:
-            return None
+                # 5xx 等 → 继续重试
+                last_exc = RuntimeError(f"HTTP {r.status_code}")
+            except (_RateLimitError, _HtmlResponseError):
+                raise
+            except Exception as e:
+                last_exc = e
+        return None
     
-    # -- endpoints --
+    # ================================================================
+    # mangacopy.com 数据源（与拷贝漫画同源，网页 SSR 提供题材与列表）
+    # ================================================================
+    MC_SITE = "https://www.mangacopy.com"
+
+    _MC_THEMES_CACHE = None
+    _MC_THEMES_LOCK = threading.Lock()
+    _MC_THEMES_LOADING = False
+
+    @staticmethod
+    def _html_unescape(s):
+        """HTML 实体反转义（&#x27; &#39; &amp; 等）"""
+        if not s:
+            return ""
+        return (s.replace("&#x27;", "'").replace("&#39;", "'")
+                 .replace("&#x2F;", "/").replace("&#x3D;", "=")
+                 .replace("&quot;", '"').replace("&lt;", "<")
+                 .replace("&gt;", ">").replace("&nbsp;", " ")
+                 .replace("&amp;", "&"))
+
+    @staticmethod
+    def _py_literal_to_json(s):
+        """Python 字面量 → 标准 JSON（mangacopy 的 list 属性是单引号 repr）。
+        实测数据不含双引号与反斜杠，因此逐字符扫描把字符串定界符换成双引号即可。"""
+        if not s:
+            return None
+        out = []
+        in_str = False
+        quote = ''
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if not in_str:
+                if ch == "'" or ch == '"':
+                    in_str = True
+                    quote = ch
+                    out.append('"')
+                else:
+                    out.append(ch)
+            else:
+                if ch == '\\':
+                    if i + 1 < n:
+                        nx = s[i + 1]
+                        if nx == "'":
+                            out.append("'")
+                        else:
+                            out.append(ch)
+                            out.append(nx)
+                        i += 2
+                        continue
+                    out.append(ch)
+                elif ch == quote:
+                    in_str = False
+                    out.append('"')
+                else:
+                    out.append(ch)
+            i += 1
+        if in_str:
+            return None
+        return ''.join(out)
+
+    def mangacopy_themes(self):
+        """获取 mangacopy 题材清单（返回当前已知部分，可能为空）。
+
+        【v1.6】题材来源有两处：
+          1) 官方 API /h5/filterIndex/comic/tags —— 快但只有 20 个
+          2) 网页 /filter —— 完整 64 个，但该页在部分网络下很慢/不稳定
+        两者都放在后台线程里跑，本方法立即返回已有缓存，
+        加载完成后调用方可通过 mangacopy_themes_ready() 轮询刷新 UI。
+        """
+        with API._MC_THEMES_LOCK:
+            if API._MC_THEMES_CACHE:
+                return API._MC_THEMES_CACHE
+
+        # 启动一次后台加载（多线程调用时只启动一次）
+        with API._MC_THEMES_LOCK:
+            if API._MC_THEMES_LOADING:
+                return []
+            API._MC_THEMES_LOADING = True
+
+        def worker():
+            try:
+                items = []
+                seen = set()
+
+                def add(name, pw):
+                    if not pw or pw in seen:
+                        return
+                    seen.add(pw)
+                    items.append({"name": (name or pw).strip(), "path_word": pw})
+
+                # ---- 1) 官方 API（快、稳，但只有 20 个）----
+                try:
+                    r = self._mangacopy_api_tags()
+                    for t in (r.get("theme") or []):
+                        if isinstance(t, dict):
+                            add(t.get("name", ""), t.get("path_word", ""))
+                except Exception:
+                    pass
+                if items:
+                    with API._MC_THEMES_LOCK:
+                        API._MC_THEMES_CACHE = list(items)
+
+                # ---- 2) 网页 /filter（补齐到 64 个）----
+                html = self._fetch_html(f"{API.MC_SITE}/filter", timeout=8)
+                if html:
+                    for m in re.finditer(r'href="/comics\?theme=([a-z0-9_]+)"[^>]*>\s*([^<]{1,20})\s*<',
+                                         html):
+                        add(m.group(2), m.group(1))
+                if items:
+                    with API._MC_THEMES_LOCK:
+                        API._MC_THEMES_CACHE = list(items)
+            finally:
+                with API._MC_THEMES_LOCK:
+                    API._MC_THEMES_LOADING = False
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            with API._MC_THEMES_LOCK:
+                API._MC_THEMES_LOADING = False
+        return []
+
+    def mangacopy_themes_ready(self):
+        """后台题材加载是否已完成（用于 UI 轮询刷新）。"""
+        with API._MC_THEMES_LOCK:
+            return not API._MC_THEMES_LOADING
+
+    def _mangacopy_api_tags(self):
+        """mangacopy 官方 API 题材清单 /h5/filterIndex/comic/tags?type=1
+
+        走 requests.Session（复用连接）而非 curl 子进程 —— 题材是 GUI 首屏
+        需要的数据，curl 每次冷启动 + TLS 握手要 3~5 秒，Session 只要 1 秒内。
+        """
+        url = "https://api.mangacopy.com/api/v3/h5/filterIndex/comic/tags?type=1"
+        headers = {
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "platform": "1",
+            "version": "2025.08.15",
+            "region": "1",
+        }
+        data = self._mc_api_json(url, {"type": "1"}, headers)
+        if data is None:
+            return {}
+        results = data.get("results", data)
+        return results if isinstance(results, dict) else {}
+
+    def mangacopy_browse(self, theme="", ordering="", offset=0):
+        """mangacopy 分类浏览。
+
+        【v1.6】优先走 mangacopy 官方 Web API（api.mangacopy.com/api/v3/comics），
+        支持 limit/offset/theme/ordering 完整分页与筛选；
+        失败时回退到网页 SSR（/comics 页面把数据放在
+        <div class="exemptComic-box" total="N" list="[...]">，但只给首页 50 条）。
+        返回 {"list": [...], "total": N}
+        """
+        # ---- 优先：官方 Web API（分页正确）----
+        # 站点偶发 TLS/风控失败，最多重试 3 次，全部失败才走 SSR 回退
+        api_err = None
+        for attempt in range(3):
+            try:
+                r = self._mangacopy_api_comics(theme=theme, ordering=ordering, offset=offset)
+                if r and r.get("list"):
+                    return r
+                # 返回空列表是合法结果（末页越界），不重试
+                if r is not None:
+                    return r
+            except Exception as e:
+                api_err = e
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+
+        # ---- 回退：网页 SSR（仅首页 50 条，不支持翻页）----
+        if offset > 0:
+            # SSR 拿不到第 2 页以后的数据，返回空列表而不是错误地重复第 1 页
+            return {"list": [], "total": 0}
+        url = f"{API.MC_SITE}/comics?"
+        if theme:
+            url += f"theme={theme}&"
+        if ordering:
+            url += f"ordering={ordering}"
+        html = self._fetch_html(url, timeout=18)
+        if not html:
+            return {"list": [], "total": 0}
+        m = re.search(r'exemptComic-box([^>]*)', html)
+        if not m:
+            return {"list": [], "total": 0}
+        attrs = m.group(1)
+        total = 0
+        mt = re.search(r'total="(\d+)"', attrs)
+        if mt:
+            try:
+                total = int(mt.group(1))
+            except Exception:
+                total = 0
+        ml = re.search(r'list="([^"]+)"', attrs)
+        if not ml:
+            return {"list": [], "total": total}
+        raw = API._html_unescape(ml.group(1))
+        js = API._py_literal_to_json(raw)
+        if not js:
+            return {"list": [], "total": total}
+        try:
+            arr = json.loads(js)
+        except Exception:
+            return {"list": [], "total": total}
+        out = []
+        for c in arr:
+            if not isinstance(c, dict):
+                continue
+            name = c.get("name", "")
+            pw = c.get("path_word", "")
+            if not name or not pw:
+                continue
+            au = c.get("author")
+            if isinstance(au, list):
+                au = " / ".join([a.get("name", "") for a in au if isinstance(a, dict)])
+            out.append({
+                "name": name,
+                "path_word": pw,
+                "cover": c.get("cover", ""),
+                "author": au if isinstance(au, str) else "",
+                "status": str(c.get("status", "")),
+                "popular": c.get("popular", 0) or 0,
+                "brief": "",
+            })
+        # SSR 只有首页数据（offset 已在上面拦截），不做切片
+        return {"list": out, "total": total}
+
+    def _mangacopy_api_comics(self, theme="", ordering="", offset=0, limit=50):
+        """通过 mangacopy 官方 Web API 取分类列表（支持完整分页/筛选）。
+
+        端点: https://api.mangacopy.com/api/v3/comics
+        参数: limit / offset / theme / ordering
+        返回 {"list": [...], "total": N}
+
+        【v1.6】优先走 requests.Session（复用连接，避免 curl 每次冷启动+TLS 握手），
+        失败再回退 curl。
+        """
+        url = "https://api.mangacopy.com/api/v3/comics"
+        params = {"limit": limit, "offset": offset}
+        if theme:
+            params["theme"] = theme
+        if ordering:
+            params["ordering"] = ordering
+        headers = {
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "platform": "1",
+            "version": "2025.08.15",
+            "region": "1",
+        }
+
+        data = self._mc_api_json(url, params, headers)
+        if data is None:
+            # 回退：curl 路径
+            saved = self.base_url
+            saved_platform = self.platform
+            saved_app_ver = self.app_ver
+            try:
+                self.base_url = "https://api.mangacopy.com/api/v3"
+                self.platform = "1"
+                self.app_ver = "3.0.6"
+                r = self.get("/comics", params=params, timeout=20)
+            finally:
+                self.base_url = saved
+                self.platform = saved_platform
+                self.app_ver = saved_app_ver
+            if not isinstance(r, dict):
+                return {"list": [], "total": 0}
+            results = r.get("results", r)
+            if not isinstance(results, dict):
+                return {"list": [], "total": 0}
+            return self._mc_comics_to_list(results)
+
+        results = data.get("results", data)
+        if not isinstance(results, dict):
+            return {"list": [], "total": 0}
+        return self._mc_comics_to_list(results)
+
+    @staticmethod
+    def _mc_comics_to_list(results):
+        """mangacopy API results → 统一列表结构"""
+        total = results.get("total", 0) or 0
+        out = []
+        for c in (results.get("list") or []):
+            if not isinstance(c, dict):
+                continue
+            name = c.get("name", "")
+            pw = c.get("path_word", "")
+            if not name or not pw:
+                continue
+            au = c.get("author")
+            if isinstance(au, list):
+                au = " / ".join([a.get("name", "") for a in au if isinstance(a, dict)])
+            elif isinstance(au, dict):
+                au = au.get("name", "")
+            out.append({
+                "name": name,
+                "path_word": pw,
+                "cover": c.get("cover", "") or "",
+                "author": au if isinstance(au, str) else "",
+                "status": str(c.get("status", "")),
+                "popular": c.get("popular", 0) or 0,
+                "brief": "",
+            })
+        return {"list": out, "total": total}
+
+    @staticmethod
+    def _mc_api_json(url, params, headers):
+        """GET mangacopy API 并解析 JSON（代理优先 → 直连），失败返回 None。
+
+        使用共享 Session（keep-alive）复用 TLS 连接，避免每次冷启动。
+        """
+        sess = API._mc_session()
+        last = None
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.4 * attempt)
+            try:
+                # 连接+读取总超时收紧到 8 秒，避免代理链路卡死时长时间无响应
+                r = sess.get(url, params=params, headers=headers, timeout=(4, 8))
+                if r.status_code == 200 and r.text:
+                    data = r.json()
+                    if isinstance(data, dict) and data.get("code") == 200:
+                        return data
+                    continue
+            except Exception as e:
+                last = e
+                continue
+        try:
+            r = API._get_direct_session().get(url, params=params, headers=headers, timeout=(4, 10))
+            if r.status_code == 200 and r.text:
+                data = r.json()
+                if isinstance(data, dict) and data.get("code") == 200:
+                    return data
+        except Exception as e:
+            last = e
+        return None
+
+    _mc_sess = None
+
+    @classmethod
+    def _mc_session(cls):
+        """mangacopy API 专用 Session（keep-alive，读取环境代理）"""
+        if cls._mc_sess is None:
+            s = requests.Session()
+            s.headers.update({
+                "User-Agent": UA,
+                "Accept": "application/json",
+                "Connection": "keep-alive",
+            })
+            cls._mc_sess = s
+        return cls._mc_sess
+
+    def _fetch_html(self, url, timeout=15):
+        """抓取网页 HTML（带浏览器 UA）。
+
+        【v1.6 稳定性】mangacopy.com 存在间歇性 TLS 握手失败
+        （SSLError / ConnectionReset），单次请求失败会导致解析出 0 条数据。
+        这里改为：代理链路重试 3 次（指数退避）→ 直连链路重试 2 次，
+        任何一次拿到 200 正文即返回。"""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        # 第一次：走代理（requests 默认读取 HTTP_PROXY/HTTPS_PROXY 环境变量）
+        for attempt in range(3):
+            try:
+                r = requests.get(url, headers=headers, timeout=timeout)
+                if r.status_code == 200 and r.text:
+                    return r.text
+            except Exception as e:
+                if not API._is_proxy_error(e):
+                    break
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+        # 第二次：绕过代理直连
+        for attempt in range(2):
+            try:
+                r = API._get_direct_session().get(url, headers=headers, timeout=timeout)
+                if r.status_code == 200 and r.text:
+                    return r.text
+            except Exception:
+                pass
+            if attempt < 1:
+                time.sleep(0.4)
+        return None
+
+    # ---- endpoints ----
     def login(self, user, pwd):
         """登录 — 根据平台类型使用不同认证方案。
         Web API (platform=1): 固定盐值 1729，简单 Form 格式（参考 copymanga-downloader）
@@ -5772,6 +6381,9 @@ class App:
         # page state for pagination
         self._page_state = {}
 
+        # mangacopy 题材后台加载轮询计数
+        self._mc_theme_wait = tk.IntVar(value=0)
+
         # local inventory
         self.dl_page_frame = None    # download tab frame reference
         self.local_comics = []       # scan results: [{name, path_word, uuid, local_chapters, remote_chapters, missing_chapters}]
@@ -5785,6 +6397,8 @@ class App:
 
         self._build_ui()
         self._load_discover()
+        # 预热 mangacopy 题材（后台），切到该数据源时即可立即使用
+        threading.Thread(target=self.api.mangacopy_themes, daemon=True).start()
 
     # ================================================================
     # Config
@@ -7807,23 +8421,28 @@ class App:
         ff.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         ff.columnconfigure(1, weight=1); ff.columnconfigure(3, weight=1)
 
-        ttk.Label(ff, text="排序：").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Label(ff, text="数据源：").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.cb_source = ttk.Combobox(ff, values=["拷贝漫画", "mangacopy"], state="readonly", width=22)
+        self.cb_source.current(0); self.cb_source.grid(row=0, column=1, sticky=tk.W, padx=4, pady=3)
+        self.cb_source.bind("<<ComboboxSelected>>", lambda e: self._on_source_change())
+
+        ttk.Label(ff, text="排序：").grid(row=0, column=2, sticky=tk.W, padx=(16, 0), pady=3)
         self.cb_order = ttk.Combobox(ff, values=[
             "最近更新", "最早更新", "最热门", "最多观看"
-        ], state="readonly", width=22)
-        self.cb_order.current(0); self.cb_order.grid(row=0, column=1, sticky=tk.W, padx=4, pady=3)
+        ], state="readonly", width=12)
+        self.cb_order.current(0); self.cb_order.grid(row=0, column=3, sticky=tk.W, padx=4, pady=3)
 
-        ttk.Label(ff, text="地区/状态：").grid(row=0, column=2, sticky=tk.W, padx=(16, 0), pady=3)
+        ttk.Label(ff, text="地区/状态：").grid(row=1, column=0, sticky=tk.W, pady=3)
         self.cb_top = ttk.Combobox(ff, values=["全部", "日漫", "韩漫", "美漫", "已完结"], state="readonly", width=12)
-        self.cb_top.current(0); self.cb_top.grid(row=0, column=3, sticky=tk.W, padx=4, pady=3)
+        self.cb_top.current(0); self.cb_top.grid(row=1, column=1, sticky=tk.W, padx=4, pady=3)
 
-        ttk.Label(ff, text="题材：").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.cb_theme = ttk.Combobox(ff, state="readonly", width=22)
-        self.cb_theme.grid(row=1, column=1, sticky=tk.W, padx=4, pady=3)
+        ttk.Label(ff, text="题材：").grid(row=1, column=2, sticky=tk.W, padx=(16, 0), pady=3)
+        self.cb_theme = ttk.Combobox(ff, state="readonly", width=12)
+        self.cb_theme.grid(row=1, column=3, sticky=tk.W, padx=4, pady=3)
         self.root.after(100, self._load_tags)
 
         ttk.Button(ff, text="搜索", command=self._do_browse, width=12).grid(
-            row=1, column=3, sticky=tk.E, pady=3)
+            row=2, column=3, sticky=tk.E, pady=3)
 
         # 缩略图预览 + 列表并排布局
         main_area = ttk.Frame(f)
@@ -7846,12 +8465,25 @@ class App:
 
         return f
 
+    def _on_source_change(self):
+        """切换数据源 → 重新加载题材"""
+        self.root.after(100, self._load_tags)
+        self.root.after(200, self._do_browse)
+
     def _load_tags(self):
+        source = self.cb_source.current() if getattr(self, "cb_source", None) else 0
         def w():
             try:
-                tags = self.api.tags()
+                if source == 1:
+                    # mangacopy 题材在后台线程加载（API 20 个 + 网页补齐 64 个）
+                    self._mc_theme_wait.set(0)
+                    self.api.mangacopy_themes()   # 触发后台加载
+                    self.root.after(800, self._poll_mc_themes)
+                    return
+                else:
+                    tags = self.api.tags()
+                    theme = tags.get("theme", []) if isinstance(tags, dict) else []
                 # API returns: {"theme": [...], "top": [...], "region": [...]}
-                theme = tags.get("theme", [])
                 if isinstance(theme, list):
                     self._tag_map = {}
                     self._tag_names = ["全部"]
@@ -7870,6 +8502,45 @@ class App:
             except Exception:
                 pass
         threading.Thread(target=w, daemon=True).start()
+
+    def _poll_mc_themes(self):
+        """轮询等待 mangacopy 题材后台加载完成，随后刷新下拉框。"""
+        if not getattr(self, "cb_source", None) or self.cb_source.current() != 1:
+            return
+        theme = self.api.mangacopy_themes()
+        if theme:
+            self._apply_mc_themes(theme)
+            return
+        # 尚未就绪 → 继续等（最多约 20 秒）
+        if self._mc_theme_wait.get() < 20:
+            self._mc_theme_wait.set(self._mc_theme_wait.get() + 1)
+            self.root.after(1000, self._poll_mc_themes)
+
+    def _apply_mc_themes(self, theme):
+        """把题材列表写入下拉框（保留当前选中项）。"""
+        try:
+            cur = self.cb_theme.get()
+            names = ["全部"]
+            self._tag_map = {}
+            self._tag_paths = [""]
+            for t in theme:
+                if isinstance(t, dict):
+                    name = t.get("name", "")
+                    pw = t.get("path_word", name)
+                    if name:
+                        self._tag_map[name] = pw
+                        names.append(name)
+                        self._tag_paths.append(pw)
+            self._tag_names = names
+            self.cb_theme.config(values=names)
+            if cur in names:
+                self.cb_theme.current(names.index(cur))
+        except Exception:
+            pass
+
+    def _refresh_mc_themes(self):
+        """mangacopy 题材补齐后刷新下拉框。"""
+        self._apply_mc_themes(self.api.mangacopy_themes())
 
     # top 参数映射 (匹配 venera)
     _ORDER_MAP = {
@@ -7896,6 +8567,23 @@ class App:
         self._do_browse_page(0, ordering, theme, top)
 
     def _do_browse_page(self, offset, ordering, theme, top):
+        source = self.cb_source.current() if getattr(self, "cb_source", None) else 0
+        if source == 1:
+            # ---- mangacopy 网页数据源 ----
+            self._status("正在浏览 mangacopy...")
+            def wm():
+                try:
+                    r = self.api.mangacopy_browse(theme=theme, ordering=ordering, offset=offset)
+                    items = r.get("list", [])
+                    total = r.get("total", len(items))
+                    self.root.after(0, lambda: self._populate(self.tree_browse, items))
+                    self.root.after(0, lambda: self._status(
+                        f"mangacopy: 已加载 {len(items)} 条（共 {total}）"))
+                except Exception as e:
+                    self.root.after(0, lambda e=e: self._status(f"mangacopy 浏览失败: {e}"))
+            threading.Thread(target=wm, daemon=True).start()
+            return
+
         self._status("正在浏览...")
         def w():
             try:
@@ -8238,16 +8926,23 @@ class App:
 
         def w():
             data = None
-            for hdr in (BASE_HEADERS,
-                        {"User-Agent": UA, "Referer": "https://www.copy20.com/",
-                         "Accept": "image/webp,image/*,*/*"}):
-                try:
-                    r = requests.get(url, headers=hdr, timeout=10)
-                    if r.status_code == 200 and r.content:
-                        data = r.content
-                        break
-                except Exception:
-                    continue
+            # 图片 CDN 直连通常正常，走代理反而可能 TLS 失败（rc=35），
+            # 因此先直连、失败再走代理；两种 headers 各试一轮。
+            sessions = (API._get_direct_session(), requests.Session())
+            hdrs = (BASE_HEADERS,
+                    {"User-Agent": UA, "Referer": "https://www.copy20.com/",
+                     "Accept": "image/webp,image/*,*/*"})
+            for sess in sessions:
+                for hdr in hdrs:
+                    try:
+                        r = sess.get(url, headers=hdr, timeout=10)
+                        if r.status_code == 200 and r.content:
+                            data = r.content
+                            break
+                    except Exception:
+                        continue
+                if data:
+                    break
             self.root.after(0, lambda: self._apply_preview(panel, tok, data, url))
 
         threading.Thread(target=w, daemon=True).start()

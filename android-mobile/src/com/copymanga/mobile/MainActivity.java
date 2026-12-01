@@ -961,6 +961,9 @@ public class MainActivity extends Activity implements Downloader.Listener {
     private TextView browseFoot;
     private final List<String[]> browseThemes = new ArrayList<>();
     private int browseOrder = 0, browseTop = 0, browseTheme = -1;
+    /** 分类页数据源：0=拷贝漫画 API（/comics）  1=mangacopy 网页（/comics?theme=） */
+    private int browseSource = 0;
+    private final List<TextView> browseSourceViews = new ArrayList<>();
     private int browseOffset = 0;
     private boolean browseLoading = false;
     /** 分类页是否已到末页 */
@@ -991,6 +994,37 @@ public class MainActivity extends Activity implements Downloader.Listener {
         LinearLayout filter = Ui.vertical(this);
         filter.setBackgroundColor(Ui.CARD);
         filter.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 10));
+
+        // ---- 数据源切换（拷贝漫画 API / mangacopy 网页）----
+        filter.addView(Ui.text(this, "数据源", 11.5f, Ui.TEXT2, false));
+        LinearLayout srcRow = Ui.horizontal(this);
+        srcRow.setPadding(0, Ui.dp(this, 5), 0, 0);
+        browseSourceViews.clear();
+        String[] srcNames = {"拷贝漫画", "mangacopy"};
+        for (int i = 0; i < srcNames.length; i++) {
+            final int idx = i;
+            TextView t = Ui.text(this, srcNames[i], 12.5f, Ui.TEXT2, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.rightMargin = Ui.dp(this, 6);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (browseSource == idx) return;
+                    browseSource = idx;
+                    styleBrowseChips();
+                    browseTheme = -1;
+                    browseOffset = 0;
+                    loadBrowse(true);
+                    loadBrowseThemes();
+                }
+            });
+            srcRow.addView(t);
+            browseSourceViews.add(t);
+        }
+        filter.addView(srcRow);
 
         filter.addView(Ui.text(this, "排序", 11.5f, Ui.TEXT2, false));
         LinearLayout orderRow = Ui.horizontal(this);
@@ -1093,11 +1127,17 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     /** 题材 chip（后台加载） */
     private void loadBrowseThemes() {
+        final int src = browseSource;
         net.execute(new Runnable() {
             public void run() {
                 final List<String[]> tags = new ArrayList<>();
                 try {
-                    tags.addAll(Prefs.getApi(MainActivity.this).themeTags());
+                    if (src == 1) {
+                        // mangacopy 网页题材（来自 https://www.mangacopy.com/filter）
+                        tags.addAll(Prefs.getApi(MainActivity.this).mangacopyThemes());
+                    } else {
+                        tags.addAll(Prefs.getApi(MainActivity.this).themeTags());
+                    }
                 } catch (Exception ignored) {
                 }
                 ui.post(new Runnable() {
@@ -1138,6 +1178,14 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     /** chip 选中样式 */
     private void styleBrowseChips() {
+        for (int i = 0; i < browseSourceViews.size(); i++) {
+            boolean on = i == browseSource;
+            TextView t = browseSourceViews.get(i);
+            t.setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            t.setTypeface(null, on ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            t.setBackground(on ? Ui.round(Color.parseColor("#EEE9FF"), 16, this)
+                    : Ui.round(Color.parseColor("#F2F3F8"), 16, this));
+        }
         for (int i = 0; i < browseOrderViews.size(); i++) {
             boolean on = i == browseOrder;
             TextView t = browseOrderViews.get(i);
@@ -1175,6 +1223,7 @@ public class MainActivity extends Activity implements Downloader.Listener {
         }
         if (!reset && browseNoMore) return;
         final int off = browseOffset;
+        final int src = browseSource;
         final String ordering = BROWSE_ORDERS[browseOrder][1];
         final String top = BROWSE_TOPS[browseTop][1];
         final String theme = (browseTheme >= 0 && browseTheme < browseThemes.size())
@@ -1184,7 +1233,13 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 List<Api.Comic> list = new ArrayList<>();
                 String err = null;
                 try {
-                    list = Prefs.getApi(MainActivity.this).browse(off, ordering, theme, top);
+                    if (src == 1) {
+                        // mangacopy 网页数据源（题材 + ordering）
+                        list = Prefs.getApi(MainActivity.this)
+                                .mangacopyBrowse(theme, ordering, off);
+                    } else {
+                        list = Prefs.getApi(MainActivity.this).browse(off, ordering, theme, top);
+                    }
                 } catch (Exception e) {
                     err = e.getMessage();
                 }
@@ -1787,6 +1842,64 @@ public class MainActivity extends Activity implements Downloader.Listener {
         });
         row2.addView(sw);
         card.addView(row2);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 阅读模式（全局）----
+        LinearLayout rowMode = Ui.horizontal(this);
+        rowMode.setGravity(Gravity.CENTER_VERTICAL);
+        rowMode.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout modeLeft = Ui.vertical(this);
+        modeLeft.addView(Ui.text(this, "阅读模式", 14, Ui.TEXT, false));
+        TextView modeHint = Ui.text(this, "左右翻页 / 上下滚动，对所有页面生效",
+                11, Ui.TEXT2, false);
+        modeHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        modeLeft.addView(modeHint);
+        rowMode.addView(modeLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // 两个互斥 chip
+        final TextView[] modeViews = new TextView[2];
+        final int[] modeVals = {Prefs.MODE_PAGER, Prefs.MODE_SCROLL};
+        final String[] modeNames = {"左右翻页", "上下滚动"};
+        for (int i = 0; i < 2; i++) {
+            final int idx = i;
+            TextView t = Ui.text(this, modeNames[i], 12.5f, Ui.TEXT2, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.rightMargin = Ui.dp(this, 6);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    Prefs.setReaderMode(MainActivity.this, modeVals[idx]);
+                    for (int k = 0; k < modeViews.length; k++) {
+                        boolean on = (k == idx);
+                        modeViews[k].setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+                        modeViews[k].setTypeface(null, on
+                                ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+                        modeViews[k].setBackground(on
+                                ? Ui.round(Color.parseColor("#EEE9FF"), 16, MainActivity.this)
+                                : Ui.round(Color.parseColor("#F2F3F8"), 16, MainActivity.this));
+                    }
+                    Toast.makeText(MainActivity.this,
+                            "已切换为「" + modeNames[idx] + "」模式", Toast.LENGTH_SHORT).show();
+                }
+            });
+            rowMode.addView(t);
+            modeViews[i] = t;
+        }
+        int curMode = Prefs.readerMode(this);
+        for (int k = 0; k < modeViews.length; k++) {
+            boolean on = (k == curMode);
+            modeViews[k].setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            modeViews[k].setTypeface(null, on
+                    ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            modeViews[k].setBackground(on
+                    ? Ui.round(Color.parseColor("#EEE9FF"), 16, this)
+                    : Ui.round(Color.parseColor("#F2F3F8"), 16, this));
+        }
+        card.addView(rowMode);
         card.addView(Ui.divider(this, Ui.DIVIDER));
 
         // ---- 并发下载数 ----
