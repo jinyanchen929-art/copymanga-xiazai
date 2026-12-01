@@ -3,7 +3,7 @@
 """
 拷贝漫画 GUI 工具 v1.0 正式版
 参考: lanyeeee/copymanga-downloader, venera-app/copy_manga.js
-- Web API (api.2025copy.com, api.copy3000.com, api.copymanga.info): platform=1
+- Web API (api.copy4000.com 等): platform=1，当前网页端 https://www.copy4000.com/
 - App API (manga2026/copy202601/copy2000/2024manga): platform=3, HMAC签名
 - v1.0 正式版: 二次元图标 + 搜索合并 + 队列自动下载 + 并发预加载滑动窗口 + 本地库存实时更新
 """
@@ -92,14 +92,16 @@ class _RateLimitError(Exception):
     pass
 
 # API 地址列表
-# 参考 lanyeeee/copymanga-downloader 项目，api.2025copy.com 是官方 Web API 域名
+# 参考 lanyeeee/copymanga-downloader 项目；网页端最新地址 https://www.copy4000.com/
 # Web API (platform=1): 无 HMAC 签名，与网页共享用户库，功能最全 — 推荐默认
-# api.2025copy.com:     Web API (platform=1)，官方推荐，支持登录/收藏/详情/章节/搜索/排行
-# api.manga2026.xyz:    App API (platform=3)，Venera 风格签名，独立用户库
-# api.copy202601.com:   App API (platform=3)，与网页共享用户库，但 comic2/comics 返回空
-# api.copy2000.online:  App API (platform=3)，公开API正常，登录被风控
-# api.2024manga.com:    App API (platform=3)，部分端点超时
+# api.copy4000.com:      Web API (platform=1)，当前网页端对应 API（2026-11 起）
+# api.2025copy.com:      旧 Web API，多数网络已不可达，保留兼容
+# api.manga2026.xyz:     App API (platform=3)，Venera 风格签名，独立用户库
+# api.copy202601.com:    App API (platform=3)，与网页共享用户库，但 comic2/comics 返回空
+# api.copy2000.online:   App API (platform=3)，公开API正常，登录被风控
+# api.2024manga.com:     App API (platform=3)，部分端点超时
 API_OPTIONS = {
+    "api.copy4000.com":    {"url": "https://api.copy4000.com/api/v3",    "version": "2025.08.15", "platform": "1", "app_ver": "3.0.0"},
     "api.2025copy.com":    {"url": "https://api.2025copy.com/api/v3",    "version": "2025.08.15", "platform": "1", "app_ver": "3.0.0"},
     "api.copy3000.com":    {"url": "https://api.copy3000.com/api/v3",    "version": "2025.08.15", "platform": "1", "app_ver": "3.0.0"},
     "api.copy202601.com":   {"url": "https://api.copy202601.com/api/v3",   "version": "3.0.6",     "platform": "3", "app_ver": "3.0.6"},
@@ -108,18 +110,24 @@ API_OPTIONS = {
     "api.2024manga.com":   {"url": "https://api.2024manga.com/api/v3",   "version": "3.0.6",     "platform": "3", "app_ver": "3.0.6"},
     "api.copymanga.info":  {"url": "https://api.copymanga.info/api/v3",  "version": "2025.08.15", "platform": "1", "app_ver": "3.0.0"},
 }
-DEFAULT_API_NAME = "api.copy3000.com"
+DEFAULT_API_NAME = "api.copy4000.com"
 DEFAULT_API_BASE = API_OPTIONS[DEFAULT_API_NAME]["url"]
 
 # 内置 API 名称集合（用于区分内置与用户自定义，删除时保护内置）
 _BUILTIN_API_NAMES = frozenset(API_OPTIONS.keys())
 
-# 回退域名列表 — comic2/comics/章节等受限端点自动回退（App API 域名）
+# 旧版已失效/被风控的域名 — 配置迁移用（一次性切到新默认域名）
+_LEGACY_API_NAMES = frozenset({
+    "api.2025copy.com", "api.copy3000.com", "api.copy2000.online",
+    "api.copy202601.com", "api.2024manga.com", "api.copymanga.info",
+})
+
+# 回退域名列表 — comic2/comics/章节等受限端点自动回退
 _FALLBACK_BASE_URLS = [
-    "https://api.copy3000.com/api/v3",
+    "https://api.copy4000.com/api/v3",
+    "https://api.copy5000.com/api/v3",
     "https://api.manga2026.xyz/api/v3",
     "https://api.copy202601.com/api/v3",
-    "https://api.2024manga.com/api/v3",
     "https://api.copymanga.info/api/v3",
 ]
 
@@ -374,6 +382,93 @@ def _count_images(folder_path):
     except Exception:
         pass
     return 0
+
+
+# ===== 【v165】覆盖下载(force)的续传判定 =====
+# 背景：force 任务若在「真正开始下载之前」被停止，恢复时 _resumed=True。
+# 旧逻辑用 `force and not _resumed` 决定是否清理旧图 → 不清；又用
+# `(not force) or _resumed` 决定是否跳过已存在图 → 全跳。结果旧错序图既没被删、
+# 又被当成"已下载"跳过 → 瞬间标记完成，一张都没重下。
+# 修复：用 _started 标志表示"本次覆盖是否已真正开始（旧图已清理）"：
+#   - 清理旧图：force and not _started（与 _resumed 无关，首次真正开始时清理）
+#   - 跳过已存在图：非 force 或 _started（只有清理过、或普通续传才有资格跳过）
+def _dl_should_clear_images(task):
+    """本次下载是否应清空文件夹里的旧图片（force 覆盖且尚未真正开始）"""
+    return bool(task.get("force", False)) and not task.get("_started", False)
+
+
+def _dl_should_skip_existing(task):
+    """是否跳过已存在的图片文件（断点续传）。
+    force 任务在清理旧图前不能跳过（否则旧错序图被当成已下载）；
+    清理后(_started)才可跳过本次已下的图实现续传。"""
+    return (not task.get("force", False)) or bool(task.get("_started", False))
+
+
+_IMG_URL_RE = re.compile(r'/([^/?#]+?)\.(?:jpg|jpeg|png|webp|gif|bmp)', re.I)
+# 【v166】部分 CDN 把时间戳放在"目录段"而非文件名：
+#   格式A: .../1794903252380009.jpg.c1500x.jpg   （文件名首段是数字）
+#   格式B: .../16400795025232/c1500x.jpg         （目录段是数字，文件名固定 c1500x）
+# 统一提取 URL 路径里的纯数字段（取最长者，时间戳通常 13-16 位，排除分辨率等短数字）。
+_IMG_TS_RE = re.compile(r'/(\d+)(?=[/.])', re.I)
+
+
+def _extract_img_timestamp(url):
+    """从图片 URL 提取时间戳数字串（页序键）。找不到返回 ''。"""
+    if not url:
+        return ""
+    digits = [seg for seg in _IMG_TS_RE.findall(url) if seg]
+    if digits:
+        return max(digits, key=len)
+    m = _IMG_URL_RE.search(url)
+    if m:
+        lead = re.match(r'(\d+)', m.group(1))
+        if lead:
+            return lead.group(1)
+    return ""
+
+
+def _order_chapter_contents(contents):
+    """按真实页序排列章节图片列表。
+
+    【v160】2026-11 起 copy4000 API 的 contents 已不再返回 `index` 字段，
+    且数组顺序是**乱序**的（每次请求都可能不同）。若直接按数组顺序命名，
+    下载/阅读的图片顺序就会和网页端不一致。
+
+    排序策略：
+      1. 若每项都有有效整数 `index` 且构成 0..N-1 / 1..N 完整排列 → 按 index（兼容旧 API）。
+      2. 否则按图片 URL 文件名的**完整数字串**（上传时间戳，如 1794903252380009）
+         数值升序 —— 这是站点真实的页序（v160 误用了尾号 3 位，已实测证明尾号不是页序）。
+      3. 文件名不是纯数字 / 有重复 → 保持原顺序（不冒险）。
+    """
+    if not isinstance(contents, list) or len(contents) <= 1:
+        return contents
+
+    # 1) 旧 API：index 字段有效（必须是完整排列才可信，
+    #    避免 index 全为 0 / 重复时按"原顺序"排等于没排、还会导致文件名覆盖）
+    try:
+        idxs = [it.get("index") for it in contents if isinstance(it, dict)]
+        n0 = len(contents)
+        if (len(idxs) == n0
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in idxs)
+                and sorted(idxs) in (list(range(n0)), list(range(1, n0 + 1)))):
+            return sorted(contents, key=lambda x: x["index"])
+    except Exception:
+        pass
+
+    # 2) 按时间戳数字升序（兼容两种 CDN URL 格式，见 _extract_img_timestamp）
+    n = len(contents)
+    nums = []
+    for it in contents:
+        if not isinstance(it, dict):
+            return contents
+        ts = _extract_img_timestamp(it.get("url", "") or "")
+        if not ts:
+            return contents  # 提取不到 → 保持原顺序，不冒险
+        nums.append(int(ts))
+    if len(set(nums)) != n:
+        return contents  # 有重复时间戳（可能是封面/广告）→ 保持原顺序
+    order = sorted(range(n), key=lambda i: nums[i])
+    return [contents[i] for i in order]
 
 # ============================================================
 # 图片超分辨率（Super-Resolution）模块
@@ -677,6 +772,8 @@ def _get_sr_scale_label(scale):
 
 # 网页 HTML 兜底抓取域名（API 不可用时的最后兜底）
 _WEB_FALLBACK_DOMAINS = (
+    "https://www.copy4000.com",
+    "https://www.copy5000.com",
     "https://www.copy20.com",
     "https://www.copy3000.com",
 )
@@ -910,13 +1007,14 @@ def _extract_status_from_comic_obj(c):
                 return "已完结"
     return ""
 
-def _get_chapter_status(download_dir, comic_name, ch_name, group_name=""):
+def _get_chapter_status(download_dir, comic_name, ch_name, group_name="", uuid=""):
     """Returns 'complete' / 'incomplete' / 'unknown' / 'none' for a chapter
     - complete: manifest 标记完整 或 actual >= expected
     - incomplete: manifest 标记不完整 且 actual < expected
     - unknown: 无 manifest 记录但本地有图片（无法判断是否完整）
     - none: 无本地文件
     group_name: 远程分组名（处理 "第N话(分组名)" 后缀的本地文件夹）
+    uuid: 远程章节 uuid（【v158】用于识别「目录改名/分组变化」后的同名不同章节）
     """
     if not download_dir:
         return "none"
@@ -928,6 +1026,12 @@ def _get_chapter_status(download_dir, comic_name, ch_name, group_name=""):
     for key in (ch_name, suffixed_key):
         if key and key in chapters:
             rec = chapters[key]
+            # 【v158】目录身份校验：manifest 记录了 uuid 且与当前远程章节 uuid 不同
+            # → 本地是「旧目录/旧分组的同名章节」，新章节应视为未下载。
+            # 兼容旧 manifest（无 uuid 字段）：仍按名字匹配，避免历史数据全部失效。
+            rec_uuid = rec.get("uuid", "") if isinstance(rec, dict) else ""
+            if uuid and rec_uuid and rec_uuid != uuid:
+                continue
             st = rec.get("status", "none")
             # 如果标记为 incomplete 但实际张数已达预期 → 修正为 complete
             if st == "incomplete":
@@ -983,7 +1087,7 @@ def _curl_download(url, save_path, timeout=60):
     cmd = [_CURL_EXE, "--noproxy", "*", "-s", "-L",
            "--connect-timeout", "8",
            "-H", f"User-Agent: {UA}",
-           "-H", "Referer: https://www.copy20.com/",
+           "-H", "Referer: https://www.copy4000.com/",
            "-o", save_path, url]
     try:
         result = subprocess.run(cmd, capture_output=True, text=False,
@@ -1001,7 +1105,7 @@ def _curl_download_bytes(url, timeout=60):
     cmd = [_CURL_EXE, "--noproxy", "*", "-s", "-L",
            "--connect-timeout", "8",
            "-H", f"User-Agent: {UA}",
-           "-H", "Referer: https://www.copy20.com/",
+           "-H", "Referer: https://www.copy4000.com/",
            url]
     try:
         result = subprocess.run(cmd, capture_output=True, text=False,
@@ -2196,8 +2300,9 @@ class DetailWindow(tk.Toplevel):
         _man = _load_dm_manifest(self.download_dir, comic_name)
         self._manifest = _man.get("chapters", {}) if isinstance(_man, dict) else {}
 
-        # ===== 同步章节状态：对每个有本地文件的章节，写入/更新 manifest 为 complete =====
-        # 这样无论之前是否触发过本地库存同步，章节列表都能正确显示
+        # ===== 【v158】同步章节状态：只对"uuid 一致"的本地章节写 complete =====
+        # 目录改名/分组变化后会出现同名但 uuid 不同的新章节；若仍按名字把旧文件夹
+        # 标成 complete，新章节会被永久误判"已下载"。因此必须带 uuid 记录并校验。
         if self.download_dir and self._manifest is not None:
             try:
                 _needs_save = False
@@ -2205,16 +2310,24 @@ class DetailWindow(tk.Toplevel):
                     if not isinstance(ch, dict):
                         continue
                     ch_name = ch.get("name", "?")
-                    if ch_name in self._manifest:
-                        continue  # 已有记录，跳过
+                    ch_uuid = ch.get("uuid", "")
+                    rec = self._manifest.get(ch_name)
+                    if isinstance(rec, dict):
+                        # 已有记录但 uuid 对不上 → 目录变化后的新章节，不沿用旧 complete
+                        rec_uuid = rec.get("uuid", "")
+                        if ch_uuid and rec_uuid and rec_uuid != ch_uuid:
+                            self._manifest.pop(ch_name, None)
+                            _needs_save = True
+                        continue
                     # 检查本地是否有此章节文件夹 + 图片
                     _folder = os.path.join(self.download_dir, comic_name, ch_name)
                     if os.path.isdir(_folder):
                         _cnt = _count_images(_folder)
                         if _cnt > 0:
-                            # 本地有图片但 manifest 无记录 → 写入 complete
+                            # 本地有图片但 manifest 无记录 → 写入 complete（带当前 uuid）
                             self._manifest[ch_name] = {
-                                "expected": _cnt, "actual": _cnt, "status": "complete"
+                                "expected": _cnt, "actual": _cnt,
+                                "status": "complete", "uuid": ch_uuid
                             }
                             _needs_save = True
                 if _needs_save:
@@ -2226,13 +2339,18 @@ class DetailWindow(tk.Toplevel):
         total_incomplete = 0
         total_unknown = 0  # 有本地文件但无远程 size 数据
         total_missing = 0  # 本地完全没有
+        # 【v164】主循环里已对每个章节算过 local_count，缓存起来供末尾状态回写复用，
+        # 避免回调里对 280 章重复做 O(n) 的 get_children() + 磁盘扫描导致卡死。
+        ch_local_count_map = {}
+        ch_state_map = {}
 
         # ===== 统一状态检测：用远程章节的 size 字段对比本地图片数（与主界面同一算法） =====
         remote_size_map = {}
-        # 优先用主界面缓存的 remote_chapters（离线可用），否则用本窗口 API 拉取的 chapters_data（同样含 size）
-        _size_src = list(getattr(self, 'remote_chapters', []) or [])
+        # 【v158】优先用本窗口刚从 API 拉取的最新章节目录（含最新 size/uuid）；
+        # 主界面缓存的 remote_chapters 可能是目录变化前的旧数据，仅作离线兜底。
+        _size_src = list(self.chapters_data or [])
         if not _size_src:
-            _size_src = list(self.chapters_data or [])
+            _size_src = list(getattr(self, 'remote_chapters', []) or [])
         for rc in _size_src:
             if not isinstance(rc, dict):
                 continue
@@ -2248,6 +2366,7 @@ class DetailWindow(tk.Toplevel):
         for i, ch in enumerate(self.chapters_data):
             ch_name = ch.get("name", "?")
             grp_name = ch.get("_group_name", "") or ch.get("_group", "")
+            local_count = 0  # 【v164】每章重置，供末尾状态回写复用（避免重复磁盘扫描）
 
             # 缺省值：未下载
             state_text = "❌ 未下载"
@@ -2273,7 +2392,16 @@ class DetailWindow(tk.Toplevel):
                         if local_count > 0:
                             break
 
-                if local_count > 0:
+                # 【v158】目录身份校验：同名文件夹可能属于旧目录/旧分组的章节。
+                # manifest 记录的 uuid 与当前远程 uuid 不一致 → 新章节，不能沿用旧文件判为已下载。
+                ch_uuid = ch.get("uuid", "")
+                _rec = self._manifest.get(ch_name)
+                if not isinstance(_rec, dict) and grp_name:
+                    _rec = self._manifest.get(f"{ch_name}({grp_name})")
+                _rec_uuid = _rec.get("uuid", "") if isinstance(_rec, dict) else ""
+                _uuid_changed = bool(ch_uuid and _rec_uuid and _rec_uuid != ch_uuid)
+
+                if local_count > 0 and not _uuid_changed:
                     total_missing -= 1
                     if isinstance(exp, int) and exp > 0:
                         if local_count >= exp:
@@ -2290,11 +2418,15 @@ class DetailWindow(tk.Toplevel):
                         state_text = f"📦 本地{local_count}张"
                         state_tag = "unknown"
                         total_unknown += 1
+                elif _uuid_changed:
+                    state_text = "🔄 目录已更新"
+                    state_tag = "missing"
                 # else: 保持 "❌ 未下载"
             else:
                 # === 无 remote_chapters 时回退到原有 manifest/扫描逻辑 ===
                 status = _get_chapter_status(self.download_dir, comic_name, ch_name,
-                                             group_name=grp_name)
+                                             group_name=grp_name, uuid=ch.get("uuid", ""))
+                local_count = 0  # 【v164】保证所有分支都有值，供状态回写复用
                 if status == "complete":
                     state_text = "✅ 已下载"
                     state_tag = "complete"
@@ -2337,6 +2469,10 @@ class DetailWindow(tk.Toplevel):
                     total_unknown += 1
                     total_missing -= 1
 
+            # 【v164】缓存本章最终状态与本地图片数，供末尾回调直接复用
+            ch_state_map[ch_name] = state_tag
+            ch_local_count_map[ch_name] = local_count
+
             iid = self.ch_tree.insert("", tk.END, values=(
                 i + 1,
                 ch_display,
@@ -2361,38 +2497,18 @@ class DetailWindow(tk.Toplevel):
         # 同步回 local_comics 数据源，解决"打开在线详情后主界面不更新"的问题
         if self._on_status_sync:
             try:
-                # 收集每章的实际状态（用于回写 local_chapters + manifest）
+                # 【v164】直接复用主循环已算好的状态与图片数缓存。
+                # 旧实现在这里对每章调用 get_children()（O(n)）又重新 _count_images 扫盘，
+                # 280 话时变成 O(n²) 树操作 + 280 次磁盘遍历，主线程直接卡死（未响应）。
                 ch_status_map = {}  # {ch_name: {"local_count": N, "tag": "complete"|...}}
-                for i, ch in enumerate(self.chapters_data):
+                for ch in self.chapters_data:
                     if not isinstance(ch, dict):
                         continue
                     cn = ch.get("name", "?")
-                    # 从树中读取已渲染的状态（_render 刚填入的）
-                    children = self.ch_tree.get_children()
-                    if i < len(children):
-                        vals = self.ch_tree.item(children[i], "values")
-                        if vals and len(vals) >= 4:
-                            state_text = vals[3]  # 第4列 = 状态列
-                            tag = "unknown"
-                            if "✅ 已下载" in state_text:
-                                tag = "complete"
-                            elif "⚠️ 缺页" in state_text:
-                                tag = "incomplete"
-                            elif "❌ 未下载" in state_text:
-                                tag = "missing"
-                            # 查本地实际图片数（_render 中已算过）
-                            lc = 0
-                            candidates = [cn]
-                            grp = ch.get("_group_name", "") or ch.get("_group", "")
-                            if grp:
-                                candidates.append(f"{cn}({grp})")
-                            for fn in candidates:
-                                fp = os.path.join(self.download_dir, self.comic.get("name", ""), fn)
-                                if os.path.isdir(fp):
-                                    lc = _count_images(fp)
-                                    if lc > 0:
-                                        break
-                            ch_status_map[cn] = {"local_count": lc, "tag": tag}
+                    ch_status_map[cn] = {
+                        "local_count": ch_local_count_map.get(cn, 0),
+                        "tag": ch_state_map.get(cn, "unknown"),
+                    }
 
                 self._on_status_sync({
                     "comic_name": self.comic.get("name", ""),
@@ -3855,8 +3971,10 @@ class MangaReader(tk.Toplevel):
                     # 某些 API 可能将 contents 嵌套在其他字段
                     imgs = []
 
-                # Sort by index
-                imgs.sort(key=lambda x: x.get("index", 0))
+                # 【v160】按真实页序重排（新 API 无 index 字段且返回乱序）。
+                # 旧代码 imgs.sort(key=lambda x: x.get("index", 0)) 在 index 为 None 时
+                # 会直接 TypeError，或全部相等时保持乱序。
+                imgs = _order_chapter_contents(imgs)
 
                 # 空内容直接返回，不重试 —— API 明确告知本章无图
                 # 只有网络异常才触发重试
@@ -5162,6 +5280,17 @@ class App:
                             api_name = DEFAULT_API_NAME
                     if api_name not in API_OPTIONS:
                         api_name = DEFAULT_API_NAME
+                    # 一次性迁移：旧版域名已失效/被风控，自动切到当前网页端 API。
+                    # 用户之后手动改回旧域名时不再强制迁移（标记位避免反复覆盖）。
+                    if api_name in _LEGACY_API_NAMES and not c.get("api_migrated_4000", False):
+                        api_name = DEFAULT_API_NAME
+                        c["api_name"] = api_name
+                        c["api_migrated_4000"] = True
+                        try:
+                            with open(CONFIG_FILE, "w", encoding="utf-8") as _mf:
+                                json.dump(c, _mf, ensure_ascii=False, indent=2)
+                        except Exception:
+                            pass
                     self.api_name = api_name
                     cfg = API_OPTIONS[api_name]
                     token = c.get("token", "")
@@ -6146,19 +6275,20 @@ class App:
         self._status("正在登录...")
         
         # 登录策略（参考 copymanga-downloader）：
-        # api.2025copy.com 是官方 Web API (platform=1)，与网页共享用户库，功能最全
+        # api.copy4000.com 是当前网页端 www.copy4000.com 对应的 Web API (platform=1)
         # api.copy202601.com 也是网页共享用户库，但部分端点有问题 (App API platform=3)
         # 其他域名有独立用户库，不支持收藏等功能
-        _PRIMARY_WEB = ("api.2025copy.com", "https://api.2025copy.com/api/v3")
+        _PRIMARY_WEB = ("api.copy4000.com", "https://api.copy4000.com/api/v3")
         _PRIMARY_APP = ("api.copy202601.com", "https://api.copy202601.com/api/v3")
         _LOGIN_FALLBACKS = [
-            ("api.copy2000.online", "https://api.copy2000.online/api/v3"),
+            ("api.2025copy.com", "https://api.2025copy.com/api/v3"),
+            ("api.copy3000.com", "https://api.copy3000.com/api/v3"),
         ]
         
         def w():
             last_err = ""
             
-            # Step 1: 优先尝试 api.2025copy.com (Web API，网页共享用户库)
+            # Step 1: 优先尝试 api.copy4000.com (Web API，当前网页端共享用户库)
             if self.api.base_url != _PRIMARY_WEB[1]:
                 try:
                     tmp_api = API(base_url=_PRIMARY_WEB[1])
@@ -7366,9 +7496,13 @@ class App:
         r1_aux = ttk.Frame(f); r1_aux.grid(row=1, column=0, sticky="ew", pady=(2, 4))
         r1_aux.columnconfigure(0, weight=1)  # 左侧弹性空间
 
-        # 左侧: 下载封面
+        # 左侧: 下载封面 + 重新下载（修复图片顺序）
         ttk.Button(r1_aux, text="下载封面", command=self._local_download_covers,
                    width=9).pack(side=tk.LEFT)
+        ttk.Button(r1_aux, text="重下选中", command=self._local_redownload_selected,
+                   width=9).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(r1_aux, text="重下全部", command=self._local_redownload_all,
+                   width=9).pack(side=tk.LEFT, padx=(4, 0))
 
         # 右侧: 视图切换
         view_frame = ttk.Frame(r1_aux); view_frame.pack(side=tk.RIGHT)
@@ -8984,10 +9118,6 @@ class App:
             except Exception:
                 pass
 
-        import threading
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-
         def _worker():
             _update_status(f"正在检查「{name}」的远程更新...")
 
@@ -9100,6 +9230,10 @@ class App:
             # 单本扫描完成：增量保存 JSON 缓存
             self._save_local_cache()
 
+        # 【v159】必须在 def _worker 之后才启动线程（避免 UnboundLocalError）
+        import threading as _threading
+        _threading.Thread(target=_worker, daemon=True).start()
+
     def _local_download_missing(self, c, iid):
         """将已计算的缺失/缺页章节添加到下载队列（无需重新查询 API）"""
         import re as _re
@@ -9181,11 +9315,11 @@ class App:
             except Exception:
                 pass
 
-        import threading
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-
         def _worker():
+            # 【v159】pw 在下方搜索分支会被重新赋值，必须声明 nonlocal，
+            # 否则 Python 把 pw 当局部变量 → 首次读取 `if not pw` 抛
+            # UnboundLocalError，导致每部漫画的更新都失败（表现为"全部更新"没有效果）。
+            nonlocal pw
             _update_status(f"正在查询「{name}」的最新远程章节...")
             try:
                 api_obj = self.api
@@ -9339,6 +9473,13 @@ class App:
                 _update_status(f"查询「{name}」远程更新失败: {e}")
                 # 确保即使失败也刷新行
                 _update_row()
+
+        # 【v159】必须在 def _worker 之后才启动线程。
+        # 原来的写法在函数体前就 threading.Thread(target=_worker)，会触发
+        # UnboundLocalError，导致"全部更新"遍历到第一个需联网刷新的漫画时
+        # 整体崩溃、后续漫画全部不再处理。
+        import threading as _threading
+        _threading.Thread(target=_worker, daemon=True).start()
 
     def _local_refresh_comic_row(self, comic_name):
         """【补丁24→27】按漫画名刷新本地库存单行显示（用于 DetailWindow 回调同步后更新 UI）。
@@ -9950,9 +10091,18 @@ class App:
                         total += 1
             elif c.get("matched"):
                 # 已匹配但无具体缺失 → 检查是否有数量差异
+                # 【v159】快速加载的漫画 remote_chapters 为空，只有 remote_n_cached，
+                # 旧逻辑 remote_n=0 会把它静默跳过 → "全部更新"只更新了一部。
                 remote_n = len(c.get("remote_chapters", []))
+                if not remote_n:
+                    remote_n = c.get("remote_n_cached", 0)
                 local_n = c.get("local_n", len(c.get("local_chapters", {})))
-                if isinstance(remote_n, int) and isinstance(local_n, int) and remote_n > local_n:
+                if not isinstance(local_n, int):
+                    local_n = len(c.get("local_chapters", {}))
+                if isinstance(remote_n, int) and remote_n > local_n:
+                    needs_refresh.append(c)
+                elif not c.get("remote_chapters") and c.get("path_word"):
+                    # 无远程缓存但有 path_word → 也需联网确认是否有更新
                     needs_refresh.append(c)
 
         # 对需要重新查询的漫画触发后台刷新+下载
@@ -9976,6 +10126,157 @@ class App:
             self.nb.select(self.dl_page_frame)
             self._status(f"已添加 {total} 个缺失/缺页章到下载队列"
                           + (f"，{len(needs_refresh)} 部正在查询网络..." if needs_refresh else ""))
+
+    # ===== 【v162】重新下载（修复图片顺序）=====
+    def _local_redownload_selected(self):
+        """重新下载选中的漫画（按正确页序覆盖本地文件）"""
+        sel = self.tree_local.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表/网格中选中要重新下载的漫画")
+            return
+        comics = []
+        for iid in sel:
+            try:
+                idx = self.tree_local.index(iid)
+                if idx < len(self.local_comics):
+                    comics.append(self.local_comics[idx])
+            except Exception:
+                continue
+        if not comics:
+            return
+        self._local_redownload_start(comics)
+
+    def _local_redownload_all(self):
+        """重新下载全部本地漫画（按正确页序覆盖本地文件）"""
+        if not self.local_comics:
+            messagebox.showinfo("提示", "本地库存为空，请先扫描本地")
+            return
+        self._local_redownload_start(list(self.local_comics))
+
+    def _local_redownload_start(self, comics):
+        """确认后启动后台任务：遍历每部漫画的本地章节，按正确页序重新下载。
+
+        新下载逻辑（v161 的 _order_chapter_contents + 文件名按重排位置）会保证
+        图片顺序与网页端一致；force=True 覆盖旧文件，_local_folder 复用原文件夹。
+        """
+        # 统计本地章节数用于提示
+        total_ch = 0
+        for c in comics:
+            d = os.path.join(self.download_dir, c.get("name", ""))
+            if os.path.isdir(d):
+                total_ch += sum(1 for e in os.scandir(d) if e.is_dir()
+                                and not e.name.startswith("."))
+        names = "、".join(c.get("name", "") for c in comics[:3])
+        if len(comics) > 3:
+            names += f" 等 {len(comics)} 部"
+        if not messagebox.askyesno(
+                "重新下载确认",
+                f"将对 {len(comics)} 部漫画（约 {total_ch} 个章节）重新下载，\n"
+                f"按网页端正确顺序覆盖本地图片。\n\n{names}\n\n"
+                "• 已有图片会被同名覆盖（不会删除额外文件）\n"
+                "• 过程较慢且受站点限流影响，可随时停止\n\n确定继续？"):
+            return
+        self.nb.select(self.dl_page_frame)
+        self._status(f"准备重新下载 {len(comics)} 部漫画…")
+        threading.Thread(target=self._local_redownload_worker,
+                         args=(list(comics),), daemon=True).start()
+
+    def _local_redownload_worker(self, comics):
+        """后台：解析每部漫画的本地章节 → 加入下载队列（force 覆盖）"""
+        import time as _t
+
+        def ui(msg):
+            try:
+                self.root.after(0, lambda m=msg: self._status(m))
+            except Exception:
+                pass
+
+        # 构建 本地章节名 -> 远程 chapter dict 的映射（复用扫描逻辑）
+        def remote_map(pw):
+            result = {}
+            if not pw:
+                return result
+            try:
+                r = self.api.chapters(pw)
+                if not isinstance(r, dict):
+                    return result
+                groups = r.get("groups", {})
+                if groups:
+                    for gk, gv in groups.items():
+                        gp = gv.get("path_word", gk) if isinstance(gv, dict) else gk
+                        gn = gv.get("name", gk) if isinstance(gv, dict) else gk
+                        rr = self.api.chapters(pw, gp)
+                        if isinstance(rr, dict):
+                            for ch in rr.get("list", []):
+                                if isinstance(ch, dict) and ch.get("name"):
+                                    ch = dict(ch)
+                                    ch["_group_name"] = gn
+                                    result[ch["name"]] = ch
+                        _t.sleep(0.2)
+                else:
+                    for ch in r.get("list", []):
+                        if isinstance(ch, dict) and ch.get("name"):
+                            result[ch["name"]] = ch
+            except Exception:
+                pass
+            return result
+
+        added = 0
+        skipped = 0
+        for ci, c in enumerate(comics):
+            name = c.get("name", "")
+            pw = c.get("path_word", "")
+            comic_dir = os.path.join(self.download_dir, name)
+            if not os.path.isdir(comic_dir):
+                continue
+            ui(f"重新下载：解析 {name} ({ci+1}/{len(comics)}) …")
+
+            # 无 path_word 先搜索
+            if not pw:
+                try:
+                    sr = self.api.search(name)
+                    items = sr.get("list", []) if isinstance(sr, dict) else []
+                    if items:
+                        pw = items[0].get("path_word", "")
+                        c["path_word"] = pw
+                except Exception:
+                    pass
+
+            rmap = remote_map(pw)
+            local_dirs = [e.name for e in os.scandir(comic_dir)
+                          if e.is_dir() and not e.name.startswith(".")
+                          and e.name != "_covers"]
+
+            for lname in local_dirs:
+                local_folder = os.path.join(comic_dir, lname)
+                if not any(f.lower().endswith((".webp", ".jpg", ".jpeg", ".png"))
+                           for f in os.listdir(local_folder)):
+                    continue
+                ch_dict = rmap.get(lname)
+                if not ch_dict:
+                    # 分组后缀回退：本地 "第6话(默認認)" → 远程 "第6话"
+                    base = lname.rsplit("(", 1)[0].strip()
+                    ch_dict = rmap.get(base) or rmap.get(lname.replace("(", "（").replace(")", "）"))
+                if not ch_dict:
+                    skipped += 1
+                    continue
+                try:
+                    # force=True 覆盖重下；_local_folder 复用原文件夹名
+                    self.root.after(0, lambda n=name, p=pw, ch=ch_dict, lf=lname:
+                                    self.add_dl(n, p, ch, force=True, _local_folder=lf))
+                    added += 1
+                except Exception:
+                    skipped += 1
+            _t.sleep(0.3)
+
+        def finish():
+            self._status(f"重新下载：已加入 {added} 个章节"
+                         + (f"，{skipped} 个未匹配远程跳过" if skipped else "")
+                         + "（下载队列中）")
+        try:
+            self.root.after(0, finish)
+        except Exception:
+            pass
 
     def add_dl(self, comic_name, path_word, chapter, force=False, **kwargs):
         ch_name = chapter.get("name", "?")
@@ -10057,7 +10358,11 @@ class App:
         self._dl_speed_updater()  # 启动速度刷新
         self.btn_dl_start.config(state=tk.DISABLED)
         self.btn_dl_stop.config(state=tk.NORMAL)
-        threading.Thread(target=self._dl_worker, daemon=True).start()
+        # 【v163】代际守卫：每次启动 worker 递增代际号并传入。
+        # 停止后立刻继续会产生新旧两个 worker，旧 worker 异步退出时若执行 finish
+        # 会把 dl_running/按钮状态重置，覆盖新 worker → 表面看就是任务卡住。
+        self._dl_gen = getattr(self, "_dl_gen", 0) + 1
+        threading.Thread(target=self._dl_worker, args=(self._dl_gen,), daemon=True).start()
         # 启动卡死看门狗：每 3 秒检查"预加载完成"状态是否持续 > 10 秒
         self._dl_stuck_watchdog()
 
@@ -10182,14 +10487,28 @@ class App:
                     pass
                 stopped += 1
         self._status(f"已立即停止 {stopped} 个任务")
+        # 【v163】关键修复：立即释放 dl_running，不能再依赖后台 worker 异步清理。
+        # 之前停止后 dl_running 残留 True，导致「继续下载」的
+        # `if not self.dl_running: self._dl_start()` 判定不成立，worker 永不重启，
+        # 任务永久卡在「等待中」。同时增加代际计数，让旧 worker 退出时不覆盖新状态。
+        self.dl_running = False
+        self._dl_gen = getattr(self, "_dl_gen", 0) + 1
         self.root.after(100, lambda: self.btn_dl_start.config(state=tk.NORMAL))
 
-    def _update_manifest(self, comic_name, ch_name, expected, actual):
-        """Update download manifest for a single chapter"""
+    def _update_manifest(self, comic_name, ch_name, expected, actual, uuid=""):
+        """Update download manifest for a single chapter.
+        【v158】同时记录章节 uuid —— 目录改名/分组变化后，同名章节uuid不同，
+        据此可判断本地文件属于旧目录，新章节应视为未下载。"""
         _man = _load_dm_manifest(self.download_dir, comic_name)
         chapters = _man.get("chapters", {}) if isinstance(_man, dict) else {}
         status = "complete" if actual >= expected else "incomplete"
-        chapters[ch_name] = {"expected": expected, "actual": actual, "status": status}
+        rec = chapters.get(ch_name) if isinstance(chapters.get(ch_name), dict) else {}
+        rec["expected"] = expected
+        rec["actual"] = actual
+        rec["status"] = status
+        if uuid:
+            rec["uuid"] = uuid
+        chapters[ch_name] = rec
         _save_dm_manifest(self.download_dir, comic_name, chapters,
                           _man.get("comic_status", ""),
                           _man.get("comic_types"))
@@ -10284,8 +10603,9 @@ class App:
         task.pop("_empty_retry", None)
         self.tree_dl.set(task["iid"], "状态", "等待中")
         self.tree_dl.set(task["iid"], "进度", "0/0")
-        # 【补丁31】自动启动下载：如果当前没有在运行，立即开始
-        if not self.dl_running:
+        # 【v163】自动启动下载：没有在运行、或处于停止态（dl_stop 残留）都要重启。
+        # 之前只看 dl_running，停止后残留 True 会让 worker 永不重启→卡在等待中。
+        if not self.dl_running or self.dl_stop:
             self._status("任务已恢复，自动开始下载...")
             self._dl_start()
         else:
@@ -10298,7 +10618,11 @@ class App:
         task["_retry_count"] = task.get("_retry_count", 0) + 1
         self.tree_dl.set(task["iid"], "状态", "等待中(重试)")
         self.tree_dl.set(task["iid"], "进度", "0/0")
-        if not self.dl_running:
+        # 【v163】停止态下重试也要自动重启 worker，否则卡在等待中
+        if not self.dl_running or self.dl_stop:
+            self._status("任务已加入重试，自动开始下载...")
+            self._dl_start()
+        else:
             self._status("任务已加入重试，点击「开始下载」继续")
 
     def _dl_delete_task(self, task):
@@ -10334,9 +10658,9 @@ class App:
                 self.tree_dl.set(t["iid"], "进度", "0/0")
                 count += 1
         self._status(f"已恢复 {count}/{len(tasks)} 项任务")
-        # 【补丁31】自动启动下载
+        # 【v163】自动启动下载：没有在运行、或停止态残留都要重启 worker
         if count > 0:
-            if not self.dl_running:
+            if not self.dl_running or self.dl_stop:
                 self._status(f"{count} 项任务已恢复，自动开始下载...")
                 self._dl_start()
             else:
@@ -10365,7 +10689,14 @@ class App:
         self._dl_refresh()
         self._status(f"已删除 {len(downloadable)} 项任务")
 
-    def _dl_worker(self):
+    def _dl_worker(self, gen=None):
+        # 【v163】代际守卫：旧代际 worker（停止后又被新的 _dl_start 取代）必须
+        # 尽快退出，且绝不能执行 finish 覆盖新 worker 的状态。
+        def _is_stale():
+            return gen is not None and gen != getattr(self, "_dl_gen", gen)
+
+        if _is_stale():
+            return
         delay_sec = self.dl_delay_ms.get() / 1000.0
         max_retries = self.dl_retries.get()
         max_workers = self.dl_concurrent.get()
@@ -10379,6 +10710,8 @@ class App:
             # 顺序下载：流水线式预加载 — 下载当前章 N 时，后台预加载 N+1
             active = [t for t in pending if not t.get("_paused", False)]
             if not active:
+                if _is_stale():
+                    return
                 self.root.after(0, lambda: self._status("所有任务已完成或已暂停"))
                 self.dl_running = False
                 self.root.after(0, lambda: (
@@ -10406,7 +10739,7 @@ class App:
                 _launch_prefetch(active[j])
 
             for i, task in enumerate(active):
-                if self.dl_stop:
+                if self.dl_stop or _is_stale():
                     break
                 if task.get("_paused", False):
                     continue
@@ -10427,6 +10760,8 @@ class App:
             # 并发下载：维护滑动窗口预加载 — 同时最多 N+max_workers 个任务处于"预加载或下载"状态
             active = [t for t in pending if not t.get("_paused", False)]
             if not active:
+                if _is_stale():
+                    return
                 self.root.after(0, lambda: self._status("所有任务已完成或已暂停"))
                 self.dl_running = False
                 self.root.after(0, lambda: (
@@ -10509,9 +10844,13 @@ class App:
                         except RuntimeError:
                             break  # executor 已关闭
                     # 检测到全局停止或所有任务都暂停，提前退出
-                    if self.dl_stop or all(q.get("_paused", False) for q in self.dl_queue
+                    if self.dl_stop or _is_stale() or all(q.get("_paused", False) for q in self.dl_queue
                                            if q["status"] not in ("已完成", "无内容", "出错", "⚠ 无图片(已重试3次)")):
                         break
+
+        # 【v163】旧代际 worker 绝不能执行 finish（否则覆盖新 worker 的状态）
+        if _is_stale():
+            return
 
         # finish — 区分正常完成 vs 被停止
         self.dl_running = False
@@ -10860,10 +11199,16 @@ class App:
                 self._dl_prefetch[key] = {"content": content}
             # 预加载完成提示
             img_count = len(content.get("contents", [])) if isinstance(content, dict) else 0
-            # === 关键修复：预加载时检查本地是否已完整，避免无效下载 ===
+            # === 【v158】预加载"本地已完整"检查 —— 必须校验目录身份 ===
+            # 旧逻辑只按 章节名 + 图片数 判断，目录改名/分组变化后：
+            #   新章节(新 uuid) 与本地旧文件夹同名，图片数又 >= 远程数 → 被误判"已完成"跳过下载。
+            # 修复：① force(覆盖下载) 一律不跳过；② 比对本地记录的 uuid，
+            #       uuid 不一致说明是目录变化后的新章节，不能复用旧文件夹。
             comic_name = task.get("comic_name", "")
             ch_name = task.get("chapter", {}).get("name", "?")
-            if img_count > 0 and comic_name and ch_name != "?":
+            ch_uuid = task.get("chapter", {}).get("uuid", "")
+            _force_skip = bool(task.get("force", False))
+            if img_count > 0 and comic_name and ch_name != "?" and not _force_skip:
                 folder = os.path.join(self.download_dir, comic_name, ch_name)
                 local_imgs = 0
                 if os.path.isdir(folder):
@@ -10872,16 +11217,28 @@ class App:
                                           if f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')))
                     except Exception:
                         pass
-                if local_imgs >= img_count:
-                    # 本地已完整下载，直接标记完成，跳过网络下载
+                # 目录身份校验：manifest 里同名章节的 uuid 与当前远程 uuid 不同 → 视为新章节
+                _uuid_changed = False
+                try:
+                    _man = _load_dm_manifest(self.download_dir, comic_name)
+                    _recs = _man.get("chapters", {}) if isinstance(_man, dict) else {}
+                    _rec = _recs.get(ch_name) if isinstance(_recs, dict) else None
+                    if isinstance(_rec, dict):
+                        _rec_uuid = _rec.get("uuid", "")
+                        if ch_uuid and _rec_uuid and _rec_uuid != ch_uuid:
+                            _uuid_changed = True
+                except Exception:
+                    pass
+                if local_imgs >= img_count and not _uuid_changed:
+                    # 本地已完整下载（且确实是同一章节），直接标记完成，跳过网络下载
                     task["status"] = "已完成"
                     self.root.after(0, lambda t=task, lc=local_imgs, ic=img_count, cn=ch_name: (
                         self.tree_dl.set(t["iid"], "状态", f"✅ 已完成(本地 {lc}/{ic})"),
                         self.tree_dl.set(t["iid"], "进度", f"{lc}/{lc}")
                     ))
-                    # 写入 manifest
+                    # 写入 manifest（带 uuid，供下次目录变化比对）
                     try:
-                        self._update_manifest(comic_name, ch_name, img_count, local_imgs)
+                        self._update_manifest(comic_name, ch_name, img_count, local_imgs, uuid=ch_uuid)
                     except Exception:
                         pass
                     # 直接更新 local_comics 缓存（让库存立即变 220/220）
@@ -10994,7 +11351,9 @@ class App:
                         _safe_set(e[:30], "—"))
                     return
 
-            imgs = content.get("contents", [])
+            # 【v160】API 返回的 contents 顺序是乱的且无 index 字段，
+            # 必须按真实页序重排，否则下载后的图片顺序与网页不一致。
+            imgs = _order_chapter_contents(content.get("contents", []) or [])
 
             total_imgs = len(imgs)
 
@@ -11089,6 +11448,22 @@ class App:
             # _is_continue=True 时：直接使用已有文件夹（即使有内容也继续写入）
             os.makedirs(folder, exist_ok=True)
 
+            # 【v165】覆盖重下(force)：首次真正开始时清空旧图片，避免旧错序图残留。
+            # 关键修复：不再用 `_resumed` 判断（force 任务被"停止→继续"后 _resumed=True，
+            # 旧逻辑就不清旧图 → 旧图又被当成已下载跳过 → 瞬间完成却没重下）。
+            # 改用 _started：无论是否续传，只要本次覆盖还没真正开始过，就清理一次；
+            # 清理后标记 _started，之后暂停续传就不再清理（保留本次已下的断点）。
+            if _dl_should_clear_images(task):
+                try:
+                    for _f in os.listdir(folder):
+                        if _f.lower().endswith(('.webp', '.jpg', '.jpeg', '.png')):
+                            _fp = os.path.join(folder, _f)
+                            if os.path.isfile(_fp):
+                                os.remove(_fp)
+                except Exception:
+                    pass
+                task["_started"] = True
+
             # ---- 构建下载任务列表 ----
             download_tasks = []  # [(img_idx, img_url, fname), ...]
             already_done = 0
@@ -11101,16 +11476,20 @@ class App:
                     img_url = re.sub(r'\.c\d+x\.', '.h1500x.', img_url)
                     img_url = re.sub(r'\.h\d+x\.', '.h1500x.', img_url)
 
-                idx_str = str(img.get("index", img_idx)).zfill(4)
+                # 【v160】统一用"重排后的位置"作为文件名编号（0000、0001…）。
+                # 不再依赖 index 字段（新 API 已移除；即使残留也可能为 None，会产出
+                # "None.webp"；也避免 index 重复/为 0 时相互覆盖）。
+                # imgs 已由 _order_chapter_contents 按真实页序排好，故枚举位置即页序。
+                idx_str = str(img_idx).zfill(4)
                 ext = ".webp" if ".webp" in img_url else ".jpg"
                 fname = os.path.join(folder, f"{idx_str}{ext}")
 
-                # 【补丁28】续传跳过逻辑：
-                #  - 普通下载(force=False)：跳过已存在且非空的图片
-                #  - 覆盖下载(force=True，首次"更新/补缺页")：不跳过，整章重下以修复缺页
-                #  - 续传(force=True 但 _resumed=True，即暂停后继续)：仍跳过已存在图片，从断点续传
-                #  只跳过 size>0 的文件，避免把上一次失败的 0 字节/截断残文件误判为已完成
-                _skip_existing = (not task.get("force")) or task.get("_resumed", False)
+                # 【v165】续传跳过逻辑（改用 helper）：
+                #  - 普通下载(force=False)：跳过已存在图片（续传）
+                #  - 覆盖下载(force=True)：清理旧图前(_started=False)不跳过——否则旧错序图
+                #    被当成"已下载"→ 瞬间完成不重下；清理后(_started=True)才跳过本次已下图续传
+                #  只跳 size>0 的文件，避免 0 字节残文件误判为已完成
+                _skip_existing = _dl_should_skip_existing(task)
                 if _skip_existing:
                     try:
                         if os.path.exists(fname) and os.path.getsize(fname) > 0:
@@ -11137,7 +11516,8 @@ class App:
                 task["status"] = "已完成"
                 self.root.after(0, lambda t=task, dc=total_imgs: _safe_set("已完成", f"{dc}/{dc}"))
                 _manifest_key = task.get("_actual_ch_name", ch_name)
-                self._update_manifest(task["comic_name"], _manifest_key, total_imgs, total_imgs)
+                self._update_manifest(task["comic_name"], _manifest_key, total_imgs, total_imgs,
+                                            uuid=task["chapter"].get("uuid", ""))
                 return
 
             # ---- 并行下载图片 ----
@@ -11196,7 +11576,8 @@ class App:
                 if not task.get("_paused", False):
                     task["status"] = "已停止"
                 _manifest_key = task.get("_actual_ch_name", ch_name)
-                self._update_manifest(task["comic_name"], _manifest_key, total_imgs, dl_count - fail_count)
+                self._update_manifest(task["comic_name"], _manifest_key, total_imgs, dl_count - fail_count,
+                                        uuid=task["chapter"].get("uuid", ""))
                 return
 
             # ---- 完成状态判断 ----
@@ -11211,7 +11592,8 @@ class App:
                 task["status"] = "已完成"
             self.root.after(0, lambda t=task, dc=dl_count, ti=total_imgs, sl=status_label: _safe_set(sl, f"{dc}/{ti}"))
             _manifest_key = task.get("_actual_ch_name", ch_name)
-            self._update_manifest(task["comic_name"], _manifest_key, total_imgs, dl_count - fail_count)
+            self._update_manifest(task["comic_name"], _manifest_key, total_imgs, dl_count - fail_count,
+                                        uuid=task["chapter"].get("uuid", ""))
 
         except Exception as e:
             task["status"] = "出错"

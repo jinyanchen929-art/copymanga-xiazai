@@ -1,0 +1,28 @@
+CopyManga 源码包 (v166, 2026-12-01)
+========================================
+
+包含
+----
+- copymanga_app.py   主程序（GUI + API + 下载 + 阅读器）
+- *.spec             PyInstaller 打包配置（CopyManga_v166.spec 为最新）
+- test_*.py          回归测试套件
+- verify_web_order.py / repair_chapter_order.py / batch_redownload.py  辅助工具
+- app_icon.*         程序图标
+- README.md / overview.md / requirements.txt  说明与依赖
+
+未包含（构建产物 / 外部大体积二进制）
+------------------------------------
+- dist/ dist_new/ build_v*/      各版本 exe 与构建中间物
+- realesrgan/  swiftshader/      Real-ESRGAN 超分引擎与 Vulkan 软件渲染器
+  这两个目录是程序 AI 超分功能所需的外部二进制（合计约 100MB），
+  可从项目自带的 realesrgan-bundle.zip 解压恢复，或从原项目拷贝。
+  仅打包 exe 时才需要；日常修改源码/跑测试不需要。
+
+重新打包 exe
+------------
+  pip install -r requirements.txt pyinstaller
+  pyinstaller CopyManga_v166.spec --noconfirm
+
+运行测试
+--------
+  python -m pytest test_*.py      # 或逐个 python test_xxx.py
