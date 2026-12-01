@@ -857,39 +857,50 @@ public class MainActivity extends Activity implements Downloader.Listener {
         if (dlAdapter == null) return;
         Downloader d = Downloader.get(this);
         dlAdapter.notifyDataSetChanged();
-        int done = 0, running = 0;
-        long percentSum = 0;
+        updateDownloadSummary(d);
+    }
+
+    /**
+     * 【v1.6】总体进度计算。
+     * 原先按「章节平均百分比」算：等待中的章节 total=0 直接被当作 0%，
+     * 一旦某章瞬间完成，整体百分比会大跳变。这里改为
+     * 「已完成任务数 + 进行中任务按字节比例」加权，进度连续平滑。
+     */
+    private void updateDownloadSummary(Downloader d) {
+        int done = 0, running = 0, failed = 0;
+        long sumPercent = 0;
+        int counted = 0;
         for (Downloader.Task t : d.queue) {
-            if ("已完成".equals(t.state)) done++;
-            else if (!"出错".equals(t.state) && !"无内容".equals(t.state)) running++;
-            if (t.total > 0) percentSum += (long) t.done * 100 / t.total;
+            if ("已完成".equals(t.state)) {
+                done++;
+                sumPercent += 100;
+                counted++;
+            } else if ("出错".equals(t.state) || "无内容".equals(t.state)) {
+                failed++;
+                counted++;                 // 失败的算 0%，但仍计入分母
+            } else {
+                running++;
+                sumPercent += t.percent;
+                counted++;
+            }
         }
-        int overall = d.queue.isEmpty() ? 0 : (int) (percentSum / d.queue.size());
-        dlSummary.setText(d.queue.isEmpty() ? "暂无任务"
-                : String.format("共 %d 任务 · 进行中 %d · 已完成 %d · 总体 %d%%",
-                d.queue.size(), running, done, overall));
-        dlEmpty.setText(d.queue.isEmpty()
-                ? "还没有下载任务\n在漫画详情页点「下载全部」或章节菜单里的「下载此章」" : "");
+        int overall = counted == 0 ? 0 : (int) (sumPercent / counted);
+        if (dlSummary != null) {
+            dlSummary.setText(d.queue.isEmpty() ? "暂无任务"
+                    : String.format("共 %d 任务 · 进行中 %d · 已完成 %d · 总体 %d%%",
+                    d.queue.size(), running, done, overall));
+        }
+        if (dlEmpty != null) {
+            dlEmpty.setText(d.queue.isEmpty()
+                    ? "还没有下载任务\n在漫画详情页点「下载全部」或章节菜单里的「下载此章」" : "");
+        }
     }
 
     @Override
     public void onProgress(Downloader.Task t) {
         if (dlAdapter != null && curTab == 2) {
             dlAdapter.notifyDataSetChanged();
-            if (dlSummary != null) {
-                Downloader d = Downloader.get(this);
-                int done = 0, running = 0;
-                long percentSum = 0;
-                for (Downloader.Task x : d.queue) {
-                    if ("已完成".equals(x.state)) done++;
-                    else if (!"出错".equals(x.state) && !"无内容".equals(x.state)) running++;
-                    if (x.total > 0) percentSum += (long) x.done * 100 / x.total;
-                }
-                int overall = d.queue.isEmpty() ? 0 : (int) (percentSum / d.queue.size());
-                dlSummary.setText(d.queue.isEmpty() ? "暂无任务"
-                        : String.format("共 %d 任务 · 进行中 %d · 已完成 %d · 总体 %d%%",
-                        d.queue.size(), running, done, overall));
-            }
+            updateDownloadSummary(Downloader.get(this));
         }
     }
 
@@ -942,7 +953,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
             else if ("出错".equals(t.state) || "无内容".equals(t.state)) st.setTextColor(Ui.WARNING);
             else st.setTextColor(Ui.TEXT2);
             ProgressBar pb = (ProgressBar) cv.findViewWithTag("p");
-            pb.setProgress(t.total > 0 ? (int) ((long) t.done * 100 / t.total) : 0);
+            // 【v1.6】用字节级平滑进度，避免"一下子跳满"
+            pb.setProgress(t.percent);
             return cv;
         }
     }

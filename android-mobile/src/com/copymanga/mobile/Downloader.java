@@ -43,6 +43,14 @@ public class Downloader {
         volatile boolean claimed = false;
         /** 失败原因（出错时展示） */
         public volatile String error = "";
+        /**
+         * 【v1.6 平滑进度】按字节加权的百分比（0~100）。
+         * 图片是并行下载的，若只按「已完成张数」计算，一批图片会同时完成，
+         * 进度条就会成块跳变（看起来像瞬间完成）→ 改为按字节数连续推进。
+         */
+        public volatile int percent = 0;
+        /** 上次通知 UI 的时间戳（用于节流，避免高频刷新把列表刷爆） */
+        volatile long lastNotifyAt = 0;
         public String key() { return pathWord + "|" + chapterUuid; }
     }
 
@@ -156,6 +164,36 @@ public class Downloader {
         });
     }
 
+    /**
+     * 【v1.6】节流版进度通知：两次通知间隔至少 120ms。
+     * 原来每读完一个 32KB 数据块就 post 一次到 UI 线程，
+     * 会把主线程刷爆 —— 列表来不及重绘，用户看到的进度条
+     * 就会「卡住不动后突然跳到 100%」。
+     */
+    private void notifyProgressThrottled(final Task t) {
+        long now = System.currentTimeMillis();
+        if (now - t.lastNotifyAt < 120) return;
+        t.lastNotifyAt = now;
+        notifyProgress(t);
+    }
+
+    /**
+     * 【v1.6】按字节计算平滑进度。
+     * 以「已下载字节 / 估算总字节」为主、辅以「已完成张数」，
+     * 保证进度条连续推进而不是成块跳变；上限 99%，等真正完成再置 100%。
+     */
+    private static void updatePercent(Task t, long bytesDone, long bytesTotal, int totalImages) {
+        int p;
+        if (bytesTotal > 0) {
+            p = (int) Math.min(99, bytesDone * 100 / bytesTotal);
+        } else {
+            p = (int) Math.min(99, (long) t.done * 100 / Math.max(1, totalImages));
+        }
+        // 张数兜底：图片都下完了但字节估算偏高时，至少要显示到 99%
+        if (totalImages > 0 && t.done >= totalImages && p < 99) p = 99;
+        if (p > t.percent) t.percent = p;
+    }
+
     // ---------------------------------------------------------------- 调度
 
     private synchronized ExecutorService pool() {
@@ -237,6 +275,7 @@ public class Downloader {
         try {
             t.state = "获取中";
             t.error = "";
+            t.percent = 0;
             notifyProgress(t);
             Api a = Prefs.getApi(ctx);
             final List<String> urls = a.chapterImages(t.pathWord, t.chapterUuid);
@@ -248,6 +287,7 @@ public class Downloader {
             }
             t.total = urls.size();
             t.done = 0;
+            t.percent = 0;
             final File dir = chapterDir(ctx, t.comicName, t.chapterName);
 
             // 章节内图片也并行下载（与章节任务共享线程池的并发预算）
@@ -257,6 +297,15 @@ public class Downloader {
             final AtomicInteger failCount = new AtomicInteger();
             final Object lock = new Object();
             final List<Runnable> futures = new ArrayList<>();
+
+            // 【v1.6 平滑进度】按字节累计：
+            //   bytesDone  = 本章已写入的字节数
+            //   estTotal   = 估算总字节数（首张图拿到实际大小后会被修正）
+            final java.util.concurrent.atomic.AtomicLong bytesDone =
+                    new java.util.concurrent.atomic.AtomicLong(0);
+            // 估算总大小：单图平均 150KB
+            final java.util.concurrent.atomic.AtomicLong estTotal =
+                    new java.util.concurrent.atomic.AtomicLong(urls.size() * 150000L);
 
             for (int i = 0; i < urls.size(); i++) {
                 final int idx = i;
@@ -278,19 +327,48 @@ public class Downloader {
                             File f = new File(dir, String.format(Locale.US, "%04d%s", idx, ext));
                             boolean ok;
                             if (f.exists() && f.length() > 0) {
-                                // 已完整下载 → 跳过（不浪费流量）
+                                // 已完整下载 → 跳过（不浪费流量），但要计入字节进度
+                                bytesDone.addAndGet(f.length());
                                 ok = true;
                             } else {
-                                ok = fetchImage(u, f);
-                                if (!ok) ok = fetchImage(u, f);   // 重试一次（断点续传会接着 .part 继续）
+                                final long[] written = new long[]{0};
+                                final long[] imgTotal = new long[]{0};
+                                ByteProgress bp = new ByteProgress() {
+                                    public void onBytes(long w, long total) {
+                                        // 单图增量写入字节数
+                                        long delta = w - written[0];
+                                        if (delta > 0) {
+                                            written[0] = w;
+                                            bytesDone.addAndGet(delta);
+                                        }
+                                        if (total > 0 && imgTotal[0] == 0) {
+                                            // 记录该图总大小，用于推算整章总量
+                                            imgTotal[0] = total;
+                                            // 用实际单图大小修正估算总量（至少不小于已下载量）
+                                            long est = imgTotal[0] * urls.size();
+                                            long cur = estTotal.get();
+                                            if (est > cur) estTotal.set(est);
+                                        }
+                                        updatePercent(t, bytesDone.get(), estTotal.get(),
+                                                urls.size());
+                                    }
+                                };
+                                ok = fetchImage(u, f, bp);
+                                if (!ok) {
+                                    // 重试一次（断点续传会接着 .part 继续）
+                                    // 重置单图计数基线，避免字节被重复累加
+                                    written[0] = 0;
+                                    ok = fetchImage(u, f, bp);
+                                }
                             }
                             synchronized (lock) {
                                 if (ok) okCount.incrementAndGet();
                                 else failCount.incrementAndGet();
                                 t.done++;
                             }
-                            t.state = "下载中 " + (int) (100.0 * t.done / Math.max(1, t.total)) + "%";
-                            notifyProgress(t);
+                            updatePercent(t, bytesDone.get(), estTotal.get(), urls.size());
+                            t.state = "下载中 " + t.percent + "%";
+                            notifyProgressThrottled(t);
                         } finally {
                             sem.release();
                         }
@@ -324,8 +402,11 @@ public class Downloader {
             if (fails > 0 && fails >= urls.size()) {
                 t.state = "出错";
                 t.error = "全部图片下载失败";
+                t.percent = 0;
             } else {
                 t.state = "已完成";
+                // 真正完成时才置 100%（下载过程中最多 99%，避免"瞬间跳满"）
+                t.percent = 100;
             }
             notifyProgress(t);
             notifyQueue();
@@ -344,8 +425,10 @@ public class Downloader {
      * - 写入 "xxx.jpg.part"，用 RandomAccessFile 从已有长度处继续写；
      * - 再次请求时带 "Range: bytes=N-"，服务端支持则 206 续传，否则重头写；
      * - 完成后 rename 为正式文件。
+     *
+     * 【v1.6】progress 回调会持续上报已写入字节数（用于平滑进度条）。
      */
-    private boolean fetchImage(String url, File out) {
+    private boolean fetchImage(String url, File out, ByteProgress progress) {
         HttpURLConnection c = null;
         File part = new File(out.getAbsolutePath() + ".part");
         try {
@@ -369,13 +452,22 @@ public class Downloader {
             boolean append = (code == 206 && have > 0);
             if (!append) have = 0;
 
+            // 已知总大小：206 时 Content-Length 是剩余部分，需加上已有字节
+            long clen = c.getContentLength();
+            long knownTotal = clen > 0 ? (append ? clen + have : clen) : 0;
+
             RandomAccessFile raf = new RandomAccessFile(part, "rw");
             raf.setLength(have);
             raf.seek(have);
+            if (progress != null) progress.onBytes(have, knownTotal);
             InputStream in = c.getInputStream();
             byte[] buf = new byte[32768];
             int n;
-            while ((n = in.read(buf)) > 0) raf.write(buf, 0, n);
+            while ((n = in.read(buf)) > 0) {
+                raf.write(buf, 0, n);
+                have += n;
+                if (progress != null) progress.onBytes(have, 0);
+            }
             raf.close();
             in.close();
 
@@ -390,5 +482,14 @@ public class Downloader {
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /** 字节进度回调 */
+    private interface ByteProgress {
+        /**
+         * @param written 已写入字节数
+         * @param total   已知总字节数（0 表示未知）
+         */
+        void onBytes(long written, long total);
     }
 }
