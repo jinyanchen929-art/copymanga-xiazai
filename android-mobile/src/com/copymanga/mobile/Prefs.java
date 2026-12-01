@@ -193,6 +193,61 @@ public class Prefs {
         sp(c).edit().putInt("dl_concurrent", Math.max(1, Math.min(8, v))).apply();
     }
 
+    // ---------- 下载自动重试策略（v1.7） ----------
+    /** 自动重试次数上限（0=不自动重试，最大 10，默认 3） */
+    public static int maxRetries(Context c) {
+        int v = sp(c).getInt("dl_max_retry", 3);
+        return Math.max(0, Math.min(10, v));
+    }
+
+    public static void setMaxRetries(Context c, int v) {
+        sp(c).edit().putInt("dl_max_retry", Math.max(0, Math.min(10, v))).apply();
+    }
+
+    /** 重试基础间隔（秒，1-60，默认 5）—— 实际间隔按次数递增 */
+    public static int retryBaseSeconds(Context c) {
+        int v = sp(c).getInt("dl_retry_base", 5);
+        return Math.max(1, Math.min(60, v));
+    }
+
+    public static void setRetryBaseSeconds(Context c, int v) {
+        sp(c).edit().putInt("dl_retry_base", Math.max(1, Math.min(60, v))).apply();
+    }
+
+    /**
+     * 计算第 attempt 次重试应等待的毫秒数（递增间隔）。
+     * attempt 从 1 开始：base, 2*base, 4*base … 并叠加随机抖动。
+     */
+    public static long retryDelayMs(Context c, int attempt) {
+        int base = retryBaseSeconds(c) * 1000;
+        int n = Math.max(1, Math.min(5, attempt));
+        long ms = base * (1L << (n - 1));
+        // 上限 5 分钟
+        if (ms > 300_000L) ms = 300_000L;
+        // 叠加 0~30% 随机抖动，避免多个任务同时重试形成尖峰
+        double jitter = 1.0 + (Math.random() * 0.3);
+        return (long) (ms * jitter);
+    }
+
+    // ---------- 请求伪装与地址变换（v1.7） ----------
+    /** 是否启用请求伪装（随机化 UA / 请求头 / 时序） */
+    public static boolean camouflage(Context c) {
+        return sp(c).getBoolean("dl_camouflage", true);
+    }
+
+    public static void setCamouflage(Context c, boolean v) {
+        sp(c).edit().putBoolean("dl_camouflage", v).apply();
+    }
+
+    /** 是否启用动态地址变换（失败域名冷却 + 轮转） */
+    public static boolean endpointRotation(Context c) {
+        return sp(c).getBoolean("dl_endpoint_rot", true);
+    }
+
+    public static void setEndpointRotation(Context c, boolean v) {
+        sp(c).edit().putBoolean("dl_endpoint_rot", v).apply();
+    }
+
     // ---------- 原始 KV（供 LocalStore 使用） ----------
     public static String raw(Context c, String key, String def) {
         return sp(c).getString(key, def);

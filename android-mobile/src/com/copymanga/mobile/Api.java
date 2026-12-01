@@ -104,7 +104,9 @@ public class Api {
     private static final Object RATE_LOCK = new Object();
     private static long lastRequestAt = 0;
 
-    /** 请求间隔控制（限流 + 避免瞬时突发） */
+    /** 请求间隔控制（限流 + 避免瞬时突发）
+     *  【v1.7 伪装】在基础间隔上叠加随机抖动，模拟真人浏览节奏，
+     *  避免机器式的等间隔请求被识别。 */
     private static void rateLimit() {
         synchronized (RATE_LOCK) {
             long now = System.currentTimeMillis();
@@ -118,6 +120,8 @@ public class Api {
             }
             lastRequestAt = System.currentTimeMillis();
         }
+        // 锁外做随机抖动：既不打乱限流器的全局节奏，又能打散等间隔特征
+        Camouflage.jitterDelay(0);
     }
 
     /** 连续失败计数（用于熔断：连续失败过多时暂停） */
@@ -164,14 +168,23 @@ public class Api {
 
     public boolean isAppApi() { return "3".equals(platform); }
 
-    /** 全部候选域名（当前域名优先，其余作为回退） */
+    /** 全部候选域名（当前域名优先，其余作为回退）
+     *  【v1.7】再经过 EndpointPool 动态排序：轮转起点 + 失败冷却，
+     *  把流量分散到多个入口，避免单域名被封后全线卡死。 */
     private List<Host> fallbackChain() {
         List<Host> chain = new ArrayList<>();
         chain.add(new Host(hostName, base, true));
         for (Host h : BUILTIN_HOSTS) {
             if (!h.url.equals(base)) chain.add(h);
         }
-        return chain;
+        // 注意：构建用 -source 8 且 bootclasspath 为 android.jar，
+        //      android.jar 不含 LambdaMetafactory，Lambda 会编译失败 → 用匿名内部类。
+        return EndpointPool.order(chain, new EndpointPool.UrlOf<Host>() {
+            @Override
+            public String url(Host h) {
+                return h.url;
+            }
+        });
     }
 
     // ---------------- 底层 HTTP ----------------
@@ -222,13 +235,20 @@ public class Api {
 
     /** 构建请求头（Web / App 两种风格） */
     private void applyHeaders(HttpURLConnection c) throws Exception {
-        c.setRequestProperty("User-Agent", UA);
-        c.setRequestProperty("Accept", "application/json");
+        // 【v1.7 伪装】UA / Accept / Referer / Accept-Language 随机化
+        c.setRequestProperty("User-Agent", Camouflage.userAgent());
+        c.setRequestProperty("Accept", Camouflage.acceptJson());
+        c.setRequestProperty("Accept-Language", Camouflage.acceptLanguage());
         c.setRequestProperty("Accept-Encoding", "gzip");
         // Referer：与桌面端保持一致，缺失时部分站点会拒绝
-        c.setRequestProperty("Referer", REFERER);
+        c.setRequestProperty("Referer", Camouflage.referer());
         // 明确 keep-alive，复用连接减少 TLS 握手
-        c.setRequestProperty("Connection", "keep-alive");
+        // 【v1.7】少量请求随机关闭长连接，模拟真实客户端的连接重建节奏
+        if (Camouflage.randomNoKeepAlive()) {
+            c.setRequestProperty("Connection", "close");
+        } else {
+            c.setRequestProperty("Connection", "keep-alive");
+        }
         if (!isAppApi()) {
             c.setRequestProperty("platform", "1");
             c.setRequestProperty("version", appVersion);
@@ -372,9 +392,14 @@ public class Api {
         List<Host> chain = noFallback ? fallbackChain().subList(0, 1) : fallbackChain();
         for (Host h : chain) {
             try {
-                return requestRaw(h.url, path, 1);
+                JSONObject r = requestRaw(h.url, path, 1);
+                // 【v1.7】成功 → 解除该地址的封禁冷却
+                EndpointPool.markSuccess(h.url);
+                return r;
             } catch (Exception e) {
                 last = e;
+                // 【v1.7】失败 → 该地址进入递增退避的冷却期
+                EndpointPool.markFailed(h.url);
             }
         }
         throw last instanceof ApiError ? (ApiError) last : new ApiError(String.valueOf(

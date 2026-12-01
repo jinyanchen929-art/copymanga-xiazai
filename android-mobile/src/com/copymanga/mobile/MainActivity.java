@@ -124,6 +124,9 @@ public class MainActivity extends Activity implements Downloader.Listener {
         super.onCreate(b);
         ImgLoader.init(getApplicationContext());
         Downloader.get(this).addListener(this);
+        // 【v1.7】把设置里的开关同步到全局伪装 / 地址变换状态
+        Camouflage.setEnabled(Prefs.camouflage(this));
+        EndpointPool.setEnabled(Prefs.endpointRotation(this));
         buildRoot();
         switchTab(0);
     }
@@ -932,6 +935,17 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 st.setTag("s");
                 line1.addView(name, new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                // 【v1.7】操作按钮：重试 / 删除
+                TextView retryBtn = Ui.text(MainActivity.this, "⟳ 重试", 12, Ui.PRIMARY, true);
+                retryBtn.setTag("retry");
+                retryBtn.setPadding(Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3),
+                        Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3));
+                TextView delBtn = Ui.text(MainActivity.this, "删除", 12, Ui.WARNING, true);
+                delBtn.setTag("del");
+                delBtn.setPadding(Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3),
+                        Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3));
+                line1.addView(retryBtn);
+                line1.addView(delBtn);
                 line1.addView(st);
                 ProgressBar pb = new ProgressBar(MainActivity.this, null,
                         android.R.attr.progressBarStyleHorizontal);
@@ -945,16 +959,39 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 row.addView(pb, plp);
                 cv = row;
             }
-            Downloader.Task t = Downloader.get(MainActivity.this).queue.get(pos);
+            final Downloader.Task t = Downloader.get(MainActivity.this).queue.get(pos);
             ((TextView) cv.findViewWithTag("n")).setText(t.chapterName);
-            TextView st = cv.findViewWithTag("s");
+            TextView st = (TextView) cv.findViewWithTag("s");
             st.setText(t.state + (t.total > 0 ? "  " + t.done + "/" + t.total : ""));
             if ("已完成".equals(t.state)) st.setTextColor(Ui.SUCCESS);
-            else if ("出错".equals(t.state) || "无内容".equals(t.state)) st.setTextColor(Ui.WARNING);
+            else if ("出错".equals(t.state) || "无内容".equals(t.state)
+                    || "重试耗尽".equals(t.state)) st.setTextColor(Ui.WARNING);
             else st.setTextColor(Ui.TEXT2);
             ProgressBar pb = (ProgressBar) cv.findViewWithTag("p");
             // 【v1.6】用字节级平滑进度，避免"一下子跳满"
             pb.setProgress(t.percent);
+
+            // 【v1.7】重试按钮：仅失败任务可点，其余置灰
+            TextView retryBtn = (TextView) cv.findViewWithTag("retry");
+            boolean failed = Downloader.isFailed(t);
+            retryBtn.setVisibility(failed ? View.VISIBLE : View.GONE);
+            retryBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    Downloader.get(MainActivity.this).retryTask(t);
+                    Toast.makeText(MainActivity.this, "已重新加入队列", Toast.LENGTH_SHORT).show();
+                    refreshDownloadPage();
+                }
+            });
+
+            // 【v1.7】删除按钮：移除指定任务
+            TextView delBtn = (TextView) cv.findViewWithTag("del");
+            delBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    Downloader.get(MainActivity.this).remove(t);
+                    Toast.makeText(MainActivity.this, "已删除任务", Toast.LENGTH_SHORT).show();
+                    refreshDownloadPage();
+                }
+            });
             return cv;
         }
     }
@@ -1966,6 +2003,168 @@ public class MainActivity extends Activity implements Downloader.Listener {
         });
         rowConc.addView(concPlus);
         card.addView(rowConc);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 【v1.7】自动重试策略 ----
+        LinearLayout rowRetry = Ui.horizontal(this);
+        rowRetry.setGravity(Gravity.CENTER_VERTICAL);
+        rowRetry.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout retryLeft = Ui.vertical(this);
+        retryLeft.addView(Ui.text(this, "自动重试次数", 14, Ui.TEXT, false));
+        TextView retryHint = Ui.text(this, "下载失败后自动重试的上限（0-10），间隔递增",
+                11, Ui.TEXT2, false);
+        retryHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        retryLeft.addView(retryHint);
+        rowRetry.addView(retryLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView retryVal = Ui.text(this,
+                String.valueOf(Prefs.maxRetries(this)), 15, Ui.PRIMARY, true);
+        retryVal.setGravity(Gravity.CENTER);
+        retryVal.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        retryVal.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        LinearLayout.LayoutParams rvp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 42), ViewGroup.LayoutParams.WRAP_CONTENT);
+        rvp.rightMargin = Ui.dp(this, 6);
+        retryVal.setLayoutParams(rvp);
+        rowRetry.addView(retryVal);
+
+        TextView retryMinus = Ui.text(this, "−", 17, Ui.PRIMARY, true);
+        retryMinus.setGravity(Gravity.CENTER);
+        retryMinus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        retryMinus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        retryMinus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int n = Math.max(0, Prefs.maxRetries(MainActivity.this) - 1);
+                Prefs.setMaxRetries(MainActivity.this, n);
+                retryVal.setText(String.valueOf(n));
+            }
+        });
+        rowRetry.addView(retryMinus);
+
+        TextView retryPlus = Ui.text(this, "+", 17, Ui.PRIMARY, true);
+        retryPlus.setGravity(Gravity.CENTER);
+        retryPlus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        retryPlus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        retryPlus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int n = Math.min(10, Prefs.maxRetries(MainActivity.this) + 1);
+                Prefs.setMaxRetries(MainActivity.this, n);
+                retryVal.setText(String.valueOf(n));
+            }
+        });
+        rowRetry.addView(retryPlus);
+        card.addView(rowRetry);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 【v1.7】重试基础间隔 ----
+        LinearLayout rowDelay = Ui.horizontal(this);
+        rowDelay.setGravity(Gravity.CENTER_VERTICAL);
+        rowDelay.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout delayLeft = Ui.vertical(this);
+        delayLeft.addView(Ui.text(this, "重试基础间隔", 14, Ui.TEXT, false));
+        TextView delayHint = Ui.text(this, "第 1 次重试等待的秒数，之后按倍数递增",
+                11, Ui.TEXT2, false);
+        delayHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        delayLeft.addView(delayHint);
+        rowDelay.addView(delayLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView delayVal = Ui.text(this,
+                String.valueOf(Prefs.retryBaseSeconds(this)) + "s", 15, Ui.PRIMARY, true);
+        delayVal.setGravity(Gravity.CENTER);
+        delayVal.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        delayVal.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        LinearLayout.LayoutParams dvp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 52), ViewGroup.LayoutParams.WRAP_CONTENT);
+        dvp.rightMargin = Ui.dp(this, 6);
+        delayVal.setLayoutParams(dvp);
+        rowDelay.addView(delayVal);
+
+        TextView delayMinus = Ui.text(this, "−", 17, Ui.PRIMARY, true);
+        delayMinus.setGravity(Gravity.CENTER);
+        delayMinus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        delayMinus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        delayMinus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int n = Math.max(1, Prefs.retryBaseSeconds(MainActivity.this) - 1);
+                Prefs.setRetryBaseSeconds(MainActivity.this, n);
+                delayVal.setText(n + "s");
+            }
+        });
+        rowDelay.addView(delayMinus);
+
+        TextView delayPlus = Ui.text(this, "+", 17, Ui.PRIMARY, true);
+        delayPlus.setGravity(Gravity.CENTER);
+        delayPlus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        delayPlus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        delayPlus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int n = Math.min(60, Prefs.retryBaseSeconds(MainActivity.this) + 1);
+                Prefs.setRetryBaseSeconds(MainActivity.this, n);
+                delayVal.setText(n + "s");
+            }
+        });
+        rowDelay.addView(delayPlus);
+        card.addView(rowDelay);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 【v1.7】请求伪装开关 ----
+        LinearLayout rowCam = Ui.horizontal(this);
+        rowCam.setGravity(Gravity.CENTER_VERTICAL);
+        rowCam.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout camLeft = Ui.vertical(this);
+        camLeft.addView(Ui.text(this, "请求伪装", 14, Ui.TEXT, false));
+        TextView camHint = Ui.text(this, "随机化 UA / 请求头 / 请求节奏，降低被风控概率",
+                11, Ui.TEXT2, false);
+        camHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        camLeft.addView(camHint);
+        rowCam.addView(camLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView camSwitch = Ui.text(this,
+                Prefs.camouflage(this) ? "开" : "关", 14, Ui.PRIMARY, true);
+        camSwitch.setGravity(Gravity.CENTER);
+        camSwitch.setPadding(Ui.dp(this, 18), Ui.dp(this, 6), Ui.dp(this, 18), Ui.dp(this, 6));
+        camSwitch.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        camSwitch.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean now = !Prefs.camouflage(MainActivity.this);
+                Prefs.setCamouflage(MainActivity.this, now);
+                Camouflage.setEnabled(now);
+                camSwitch.setText(now ? "开" : "关");
+            }
+        });
+        rowCam.addView(camSwitch);
+        card.addView(rowCam);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 【v1.7】动态地址变换开关 ----
+        LinearLayout rowRot = Ui.horizontal(this);
+        rowRot.setGravity(Gravity.CENTER_VERTICAL);
+        rowRot.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout rotLeft = Ui.vertical(this);
+        rotLeft.addView(Ui.text(this, "动态地址变换", 14, Ui.TEXT, false));
+        TextView rotHint = Ui.text(this, "失败域名自动冷却并轮换入口，应对 IP 封禁",
+                11, Ui.TEXT2, false);
+        rotHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        rotLeft.addView(rotHint);
+        rowRot.addView(rotLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView rotSwitch = Ui.text(this,
+                Prefs.endpointRotation(this) ? "开" : "关", 14, Ui.PRIMARY, true);
+        rotSwitch.setGravity(Gravity.CENTER);
+        rotSwitch.setPadding(Ui.dp(this, 18), Ui.dp(this, 6), Ui.dp(this, 18), Ui.dp(this, 6));
+        rotSwitch.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        rotSwitch.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean now = !Prefs.endpointRotation(MainActivity.this);
+                Prefs.setEndpointRotation(MainActivity.this, now);
+                EndpointPool.setEnabled(now);
+                rotSwitch.setText(now ? "开" : "关");
+            }
+        });
+        rowRot.addView(rotSwitch);
+        card.addView(rowRot);
         card.addView(Ui.divider(this, Ui.DIVIDER));
 
         LinearLayout row3 = Ui.vertical(this);

@@ -51,6 +51,15 @@ public class Downloader {
         public volatile int percent = 0;
         /** 上次通知 UI 的时间戳（用于节流，避免高频刷新把列表刷爆） */
         volatile long lastNotifyAt = 0;
+        // ---------------- v1.7 自动重试 ----------------
+        /** 已重试次数 */
+        public volatile int retryCount = 0;
+        /** 允许的最大重试次数（来自配置，任务入队时快照） */
+        public volatile int maxRetry = 3;
+        /** 下次重试的时间戳（等待中的任务在此之前不再被调度） */
+        public volatile long nextRetryAt = 0;
+        /** 是否是用户手动触发的重试（手动重试不受冷却限制，且重置计数） */
+        public volatile boolean manualRetry = false;
         public String key() { return pathWord + "|" + chapterUuid; }
     }
 
@@ -113,17 +122,57 @@ public class Downloader {
         for (Task q : queue) {
             if (q.key().equals(t.key()) && !"已完成".equals(q.state)) return false;
         }
+        // 【v1.7】入队时快照重试策略
+        t.maxRetry = Prefs.maxRetries(ctx);
+        t.retryCount = 0;
+        t.nextRetryAt = 0;
+        t.manualRetry = false;
         queue.add(t);
         notifyQueue();
         pump();
         return true;
     }
 
-    /** 移除任务（等待中/出错的可直接移除） */
+    /**
+     * 【v1.7】手动重新下载单个任务。
+     * - 重置重试计数与错误信息
+     * - 打断正在进行的退避等待（若任务正处于重试间隔中，立即重新执行）
+     * - 若任务已完成，也允许强制重下（覆盖已下载的图片）
+     */
+    public void retryTask(Task t) {
+        if (t == null) return;
+        t.retryCount = 0;
+        t.error = "";
+        t.percent = 0;
+        t.done = 0;
+        t.nextRetryAt = 0;
+        t.manualRetry = true;
+        // 已在运行的任务：置位 manualRetry 让它放弃当前退避并重新排队
+        if (t.claimed) {
+            t.state = "等待重试";
+            notifyProgress(t);
+            return;
+        }
+        t.state = "等待中";
+        notifyProgress(t);
+        notifyQueue();
+        pump();
+    }
+
+    /** 是否处于可重试的失败状态 */
+    public static boolean isFailed(Task t) {
+        if (t == null) return false;
+        String s = t.state;
+        return "出错".equals(s) || "重试耗尽".equals(s);
+    }
+
+    /** 移除任务（等待中/出错/重试耗尽的可直接移除） */
     public void remove(Task t) {
         synchronized (queue) {
             queue.remove(t);
         }
+        // 标记打断：若该任务正在退避等待中，让它立刻退出
+        t.manualRetry = true;
         notifyQueue();
     }
 
@@ -237,11 +286,16 @@ public class Downloader {
     private void pump() {
         ExecutorService p = pool();
         List<Task> ready = new ArrayList<>();
+        long now = System.currentTimeMillis();
         synchronized (queue) {
             for (Task t : queue) {
                 if (t.claimed) continue;
                 if ("已完成".equals(t.state) || "出错".equals(t.state)
                         || "无内容".equals(t.state)) continue;
+                // 【v1.7】"重试耗尽"的任务不再自动调度，等待用户手动重试
+                if ("重试耗尽".equals(t.state)) continue;
+                // 【v1.7】处于退避冷却中的任务暂不调度
+                if (t.nextRetryAt > now) continue;
                 ready.add(t);
             }
         }
@@ -259,6 +313,7 @@ public class Downloader {
                             runTask(t);
                         } finally {
                             t.claimed = false;
+                            t.manualRetry = false;
                             pump();
                         }
                     }
@@ -271,7 +326,79 @@ public class Downloader {
 
     // ---------------------------------------------------------------- 执行
 
+    /**
+     * 【v1.7】任务执行入口：失败后按配置自动重试。
+     *
+     * 策略（可配置）：
+     *  - 最大重试次数：Prefs.maxRetries()（0 表示不自动重试）
+     *  - 重试间隔：递增（base → 2*base → 4*base …，上限 5 分钟），并叠加随机抖动
+     *  - 每次重试前重新走一遍地址变换（Api 内部会按 EndpointPool 换入口）
+     */
     private void runTask(Task t) {
+        int max = Math.max(0, t.maxRetry);
+        for (int attempt = 0; ; attempt++) {
+            boolean ok = false;
+            try {
+                ok = runTaskOnce(t);
+            } catch (Throwable e) {
+                t.state = "出错";
+                t.error = String.valueOf(e.getMessage());
+            }
+            if (ok) return;
+
+            // 失败：判定是否还能重试
+            if (attempt >= max) {
+                // 重试耗尽
+                t.state = "重试耗尽";
+                if (t.error == null || t.error.isEmpty()) t.error = "多次重试后仍失败";
+                t.percent = 0;
+                notifyProgress(t);
+                notifyQueue();
+                return;
+            }
+            t.retryCount = attempt + 1;
+            long delay = Prefs.retryDelayMs(ctx, t.retryCount);
+            t.nextRetryAt = System.currentTimeMillis() + delay;
+            t.state = "重试中 " + t.retryCount + "/" + max;
+            notifyProgress(t);
+            notifyQueue();
+
+            // 等待退避间隔（可被"手动重试"打断）
+            if (!sleepBackoff(t, delay)) {
+                // 被手动重试/移除打断 → 本次放弃
+                return;
+            }
+            t.nextRetryAt = 0;
+            t.state = "等待重试";
+            t.percent = 0;
+            t.done = 0;
+            t.error = "";
+            notifyProgress(t);
+        }
+    }
+
+    /**
+     * 退避等待。返回 false 表示被外部打断（任务被移除或用户手动触发重试）。
+     */
+    private boolean sleepBackoff(Task t, long delayMs) {
+        long end = System.currentTimeMillis() + delayMs;
+        while (System.currentTimeMillis() < end) {
+            if (!queue.contains(t)) return false;      // 任务已被删除
+            if (t.manualRetry) return false;            // 用户手动重试 → 立即接管
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 单次执行（原有逻辑）。返回 true 表示成功。
+     */
+    private boolean runTaskOnce(Task t) {
         try {
             t.state = "获取中";
             t.error = "";
@@ -283,7 +410,7 @@ public class Downloader {
                 t.state = "无内容";
                 notifyProgress(t);
                 notifyQueue();
-                return;
+                return true;      // 无内容不算失败，无需重试
             }
             t.total = urls.size();
             t.done = 0;
@@ -399,22 +526,30 @@ public class Downloader {
             synchronized (lock) {
                 fails = failCount.get();
             }
-            if (fails > 0 && fails >= urls.size()) {
+            // 【v1.7】只要有图片失败就交给外层重试（断点续传会跳过已完成的，
+            //   重试只补失败的图，不会重复下载）；全部失败时重试意义仍然存在，
+            //   因为可能是网络暂时不通。全部成功才判定完成。
+            if (fails > 0) {
                 t.state = "出错";
-                t.error = "全部图片下载失败";
+                t.error = fails >= urls.size()
+                        ? "全部图片下载失败" : (fails + " 张图片失败，可重试补下");
                 t.percent = 0;
-            } else {
-                t.state = "已完成";
-                // 真正完成时才置 100%（下载过程中最多 99%，避免"瞬间跳满"）
-                t.percent = 100;
+                notifyProgress(t);
+                notifyQueue();
+                return false;
             }
+            t.state = "已完成";
+            // 真正完成时才置 100%（下载过程中最多 99%，避免"瞬间跳满"）
+            t.percent = 100;
             notifyProgress(t);
             notifyQueue();
+            return true;
         } catch (Exception e) {
             t.state = "出错";
             t.error = String.valueOf(e.getMessage());
             notifyProgress(t);
             notifyQueue();
+            return false;
         }
     }
 
@@ -433,12 +568,21 @@ public class Downloader {
         File part = new File(out.getAbsolutePath() + ".part");
         try {
             long have = part.exists() ? part.length() : 0L;
+            // 【v1.7 伪装】随机 UA / Referer / Accept + 请求前微小抖动，
+            // 避免所有图片请求特征完全一致而被识别为批量客户端。
+            Camouflage.jitterDelay(0);
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(12000);
             c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", Api.UA);
-            c.setRequestProperty("Referer", "https://www.copy20.com/");
-            c.setRequestProperty("Accept", "image/avif,image/webp,image/*,*/*;q=0.8");
+            c.setRequestProperty("User-Agent", Camouflage.userAgent());
+            c.setRequestProperty("Referer", Camouflage.referer());
+            c.setRequestProperty("Accept", Camouflage.acceptImage());
+            c.setRequestProperty("Accept-Language", Camouflage.acceptLanguage());
+            if (Camouflage.randomNoKeepAlive()) {
+                c.setRequestProperty("Connection", "close");
+            } else {
+                c.setRequestProperty("Connection", "keep-alive");
+            }
             if (have > 0) {
                 c.setRequestProperty("Range", "bytes=" + have + "-");
             }
