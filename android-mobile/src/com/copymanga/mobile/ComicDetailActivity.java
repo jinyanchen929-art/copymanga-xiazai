@@ -5,6 +5,8 @@ import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -22,21 +24,33 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 漫画详情：封面信息 + 章节列表 + 下载 */
+/**
+ * 漫画详情（v1.3 重新设计）：
+ * 顶部封面信息卡 + 操作按钮 + 两列圆角章节胶囊（可展开/收起全部），
+ * 章节显示已下载 ✓ 与当前阅读进度 ▶。
+ */
 public class ComicDetailActivity extends Activity {
+
+    private static final int COLLAPSED_COUNT = 20;
 
     private final ExecutorService net = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String comicName, pw, cover, author, status, brief;
     private final List<Api.Chapter> chapters = new ArrayList<>();
-    private ChapterAdapter adapter;
-    private TextView statusLine;
+    /** uuid → 本地已下载图片张数 */
+    private final Map<String, Integer> localMap = new HashMap<>();
+
+    private ChapterGridAdapter adapter;
+    private TextView statusLine, favBtn, expandFoot;
     private ListView list;
+    private boolean expanded = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -48,43 +62,105 @@ public class ComicDetailActivity extends Activity {
         author = getIntent().getStringExtra("author");
         status = getIntent().getStringExtra("status");
         brief = getIntent().getStringExtra("brief");
+        if (comicName == null) comicName = "";
         buildUi();
         loadChapters();
     }
+
+    // ------------------------------------------------------------ UI
 
     private void buildUi() {
         LinearLayout root = Ui.vertical(this);
         root.setBackgroundColor(Ui.BG);
 
-        // 顶部栏
+        // ---- 顶部栏 ----
         LinearLayout bar = Ui.horizontal(this);
-        bar.setBackgroundColor(Ui.PRIMARY);
-        bar.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        bar.setBackgroundColor(Ui.CARD);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        TextView back = Ui.text(this, "←", 22, Color.WHITE, true);
-        back.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 12), 0);
+        bar.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+
+        TextView back = Ui.text(this, "‹", 26, Ui.TEXT, false);
+        back.setGravity(Gravity.CENTER);
+        back.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 18, this));
+        bar.addView(back, new LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
         back.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { finish(); }
         });
-        bar.addView(back);
-        bar.addView(Ui.text(this, comicName == null ? "" : comicName, 16, Color.WHITE, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView titleBar = Ui.text(this, comicName, 15.5f, Ui.TEXT, true);
+        titleBar.setMaxLines(1);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = Ui.dp(this, 10);
+        bar.addView(titleBar, tlp);
+
+        favBtn = Ui.text(this, LocalStore.isFav(this, pw) ? "★" : "☆", 20, Ui.PRIMARY, false);
+        favBtn.setGravity(Gravity.CENTER);
+        favBtn.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 18, this));
+        bar.addView(favBtn, new LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
+        favBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleFav(); }
+        });
         root.addView(bar);
 
+        // ---- 列表 ----
         list = new ListView(this);
         list.setDivider(null);
-        list.setDividerHeight(Ui.dp(this, 1));
+        list.setDividerHeight(0);
         list.setBackgroundColor(Ui.BG);
-        adapter = new ChapterAdapter();
+        list.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
+        list.setClipToPadding(false);
 
-        // 头部
+        adapter = new ChapterGridAdapter();
+
         LinearLayout head = Ui.vertical(this);
-        head.setBackgroundColor(Ui.CARD);
-        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 12));
+        head.setBackgroundColor(Ui.BG);
+        head.setPadding(0, Ui.dp(this, 10), 0, 0);
+        head.addView(buildHero());
+
+        // 章节小标题
+        LinearLayout secRow = Ui.horizontal(this);
+        secRow.setGravity(Gravity.CENTER_VERTICAL);
+        secRow.setPadding(Ui.dp(this, 4), Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 8));
+        secRow.addView(Ui.text(this, "章节", 15, Ui.TEXT, true));
+        statusLine = Ui.text(this, "加载中…", 11.5f, Ui.TEXT2, false);
+        statusLine.setGravity(Gravity.END);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        secRow.addView(statusLine, slp);
+        head.addView(secRow);
+
+        expandFoot = Ui.text(this, "", 12.5f, Ui.PRIMARY, true);
+        expandFoot.setGravity(Gravity.CENTER);
+        expandFoot.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 22));
+        expandFoot.setVisibility(View.GONE);
+        expandFoot.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                expanded = !expanded;
+                adapter.notifyDataSetChanged();
+                updateExpandFoot();
+            }
+        });
+
+        list.addHeaderView(head, null, false);
+        list.addFooterView(expandFoot, null, false);
+        list.setAdapter(adapter);
+
+        root.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+    }
+
+    /** 封面信息卡 */
+    private View buildHero() {
+        LinearLayout card = Ui.vertical(this);
+        card.setBackground(Ui.round(Ui.CARD, 16, this));
+        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14));
 
         LinearLayout top = Ui.horizontal(this);
+
         ImageView cv = new ImageView(this);
-        cv.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this, 104), Ui.dp(this, 140)));
+        cv.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this, 96), Ui.dp(this, 128)));
         cv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         cv.setBackgroundResource(R.drawable.cover_bg);
         ImgLoader.load(cover, cv);
@@ -95,83 +171,102 @@ public class ComicDetailActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         ilp.leftMargin = Ui.dp(this, 14);
         info.setLayoutParams(ilp);
-        TextView title = Ui.text(this, comicName == null ? "" : comicName, 17, Ui.TEXT, true);
+
+        TextView title = Ui.text(this, comicName, 16.5f, Ui.TEXT, true);
         title.setMaxLines(2);
         info.addView(title);
-        TextView au = Ui.text(this, "作者：" + (author == null || author.isEmpty() ? "佚名" : author),
+
+        TextView au = Ui.text(this, author == null || author.isEmpty() ? "作者：佚名" : "作者：" + author,
                 12, Ui.TEXT2, false);
         au.setPadding(0, Ui.dp(this, 6), 0, 0);
         info.addView(au);
+
+        // 状态 chip
+        LinearLayout chips = Ui.horizontal(this);
+        chips.setPadding(0, Ui.dp(this, 8), 0, 0);
         if (status != null && !status.isEmpty()) {
-            TextView st = Ui.text(this, status, 11, Ui.PRIMARY, true);
-            st.setPadding(Ui.dp(this, 8), Ui.dp(this, 3), Ui.dp(this, 8), Ui.dp(this, 3));
-            st.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 8, this));
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            slp.topMargin = Ui.dp(this, 8);
-            info.addView(st, slp);
+            chips.addView(chip(status, Color.parseColor("#EEE9FF"), Ui.PRIMARY));
         }
-        statusLine = Ui.text(this, "章节加载中…", 12, Ui.TEXT2, false);
-        statusLine.setPadding(0, Ui.dp(this, 8), 0, 0);
-        info.addView(statusLine);
+        info.addView(chips);
         top.addView(info);
-        head.addView(top);
+        card.addView(top);
 
         if (brief != null && !brief.isEmpty()) {
-            TextView br = Ui.text(this, brief, 12, Ui.TEXT2, false);
-            br.setMaxLines(4);
-            br.setLineSpacing(Ui.dp(this, 2), 1f);
+            TextView br = Ui.text(this, brief.trim(), 12, Ui.TEXT2, false);
+            br.setMaxLines(3);
+            br.setLineSpacing(Ui.dp(this, 2.4f), 1f);
             br.setPadding(0, Ui.dp(this, 10), 0, 0);
-            head.addView(br);
+            card.addView(br);
         }
 
-        // 操作按钮
+        // 按钮：继续阅读 / 下载全部
         LinearLayout btns = Ui.horizontal(this);
         btns.setPadding(0, Ui.dp(this, 12), 0, 0);
 
-        Button dlAll = new Button(this);
-        dlAll.setText("⬇ 下载全部");
-        dlAll.setAllCaps(false);
-        dlAll.setTextSize(13.5f);
-        dlAll.setTextColor(Color.WHITE);
-        dlAll.setBackgroundResource(R.drawable.btn_primary);
-        btns.addView(dlAll, new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f));
-        dlAll.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { downloadFrom(0); }
-        });
-
         Button read = new Button(this);
-        read.setText("📖 开始阅读");
+        read.setText("继续阅读");
         read.setAllCaps(false);
         read.setTextSize(13.5f);
-        read.setTextColor(Ui.PRIMARY);
-        read.setBackgroundResource(R.drawable.btn_ghost);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f);
-        rlp.leftMargin = Ui.dp(this, 10);
-        btns.addView(read, rlp);
+        read.setTextColor(Color.WHITE);
+        read.setBackgroundResource(R.drawable.btn_primary);
+        btns.addView(read, new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f));
         read.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (chapters.isEmpty()) { Toast.makeText(ComicDetailActivity.this, "章节还没加载完",
-                        Toast.LENGTH_SHORT).show(); return; }
-                openReader(0);
+                if (chapters.isEmpty()) {
+                    Toast.makeText(ComicDetailActivity.this, "章节还没加载完", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                openReader(resumeIndex());
             }
         });
-        head.addView(btns);
 
-        list.addHeaderView(head, null, false);
-        list.setAdapter(adapter);
-        root.addView(list, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
-                int idx = pos - 1;
-                if (idx < 0 || idx >= chapters.size()) return;
-                showChapterMenu(idx);
-            }
+        Button dlAll = new Button(this);
+        dlAll.setText("下载全部");
+        dlAll.setAllCaps(false);
+        dlAll.setTextSize(13.5f);
+        dlAll.setTextColor(Ui.PRIMARY);
+        dlAll.setBackgroundResource(R.drawable.btn_ghost);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f);
+        dlp.leftMargin = Ui.dp(this, 10);
+        btns.addView(dlAll, dlp);
+        dlAll.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { confirmDownloadAll(); }
         });
-        setContentView(root);
+        card.addView(btns);
+        return card;
     }
+
+    private TextView chip(String text, int bg, int fg) {
+        TextView t = Ui.text(this, text, 11, fg, false);
+        t.setPadding(Ui.dp(this, 9), Ui.dp(this, 3), Ui.dp(this, 9), Ui.dp(this, 3));
+        t.setBackground(Ui.round(bg, 8, this));
+        return t;
+    }
+
+    private int resumeIndex() {
+        String last = Prefs.lastChapter(this, comicName);
+        if (last != null && !last.isEmpty()) {
+            for (int i = 0; i < chapters.size(); i++) {
+                if (chapters.get(i).name.equals(last)) return i;
+            }
+        }
+        return 0;
+    }
+
+    private void toggleFav() {
+        Api.Comic cm = new Api.Comic();
+        cm.name = comicName;
+        cm.pathWord = pw == null ? "" : pw;
+        cm.cover = cover == null ? "" : cover;
+        cm.author = author == null ? "" : author;
+        cm.status = status == null ? "" : status;
+        cm.brief = brief == null ? "" : brief;
+        boolean now = LocalStore.toggleFav(this, cm);
+        if (favBtn != null) favBtn.setText(now ? "★" : "☆");
+        Toast.makeText(this, now ? "已加入本地收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
+    }
+
+    // ------------------------------------------------------------ 数据
 
     private void loadChapters() {
         net.execute(new Runnable() {
@@ -179,15 +274,23 @@ public class ComicDetailActivity extends Activity {
                 try {
                     Api api = Prefs.getApi(ComicDetailActivity.this);
                     final List<Api.Chapter> chs = api.chapters(pw);
+                    final Map<String, Integer> lm = new HashMap<>();
+                    for (Api.Chapter c : chs) {
+                        int n = countLocal(c);
+                        if (n > 0) lm.put(c.uuid, n);
+                    }
                     ui.post(new Runnable() {
                         public void run() {
                             chapters.clear();
                             chapters.addAll(chs);
+                            localMap.clear();
+                            localMap.putAll(lm);
                             adapter.notifyDataSetChanged();
-                            statusLine.setText(chs.size() + " 章 · 点击章节可阅读或下载");
+                            statusLine.setText(chs.size() + " 章 · 点章节开始阅读或下载");
+                            updateExpandFoot();
                         }
                     });
-                } catch (Exception e) {
+                } catch (final Exception e) {
                     final String m = String.valueOf(e.getMessage());
                     ui.post(new Runnable() {
                         public void run() { statusLine.setText("章节加载失败：" + m); }
@@ -197,7 +300,23 @@ public class ComicDetailActivity extends Activity {
         });
     }
 
-    private int localCount(Api.Chapter c) {
+    private void updateExpandFoot() {
+        if (expandFoot == null) return;
+        int n = chapters.size();
+        if (n <= COLLAPSED_COUNT) {
+            expandFoot.setVisibility(View.GONE);
+            return;
+        }
+        expandFoot.setVisibility(View.VISIBLE);
+        expandFoot.setText(expanded ? "▴ 收起" : ("▾ 显示全部 (" + n + ")"));
+    }
+
+    private int visibleCount() {
+        if (expanded) return chapters.size();
+        return Math.min(chapters.size(), COLLAPSED_COUNT);
+    }
+
+    private int countLocal(Api.Chapter c) {
         File d = new File(new File(Downloader.rootDir(this), Downloader.safe(comicName)),
                 Downloader.safe(c.name));
         if (!d.isDirectory()) return 0;
@@ -212,9 +331,12 @@ public class ComicDetailActivity extends Activity {
         return n;
     }
 
+    // ------------------------------------------------------------ 交互
+
     private void showChapterMenu(final int idx) {
+        if (idx < 0 || idx >= chapters.size()) return;
         final Api.Chapter c = chapters.get(idx);
-        int local = localCount(c);
+        int local = localMap.containsKey(c.uuid) ? localMap.get(c.uuid) : 0;
         String[] actions;
         if (local > 0) {
             actions = new String[]{"在线阅读", "本地阅读（" + local + " 张）", "重新下载"};
@@ -226,7 +348,7 @@ public class ComicDetailActivity extends Activity {
                 .setItems(actions, new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int which) {
                         if (which == 0) openReader(idx);
-                        else if (localCount(c) > 0 && which == 1) openLocalReader(c);
+                        else if (localMap.containsKey(c.uuid) && which == 1) openLocalReader(c);
                         else downloadOne(c);
                     }
                 })
@@ -245,18 +367,17 @@ public class ComicDetailActivity extends Activity {
                 Toast.LENGTH_SHORT).show();
     }
 
-    private void downloadFrom(final int start) {
+    private void confirmDownloadAll() {
         if (chapters.isEmpty()) return;
-        final int n = chapters.size() - start;
+        final int n = chapters.size();
         new AlertDialog.Builder(this)
                 .setTitle("下载确认")
-                .setMessage("从「" + chapters.get(start).name + "」开始共 " + n + " 章加入下载队列？")
+                .setMessage("共 " + n + " 章加入下载队列？")
                 .setPositiveButton("开始", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         Downloader dler = Downloader.get(ComicDetailActivity.this);
                         int added = 0;
-                        for (int i = start; i < chapters.size(); i++) {
-                            Api.Chapter c = chapters.get(i);
+                        for (Api.Chapter c : chapters) {
                             Downloader.Task t = new Downloader.Task();
                             t.comicName = comicName;
                             t.pathWord = pw;
@@ -265,7 +386,7 @@ public class ComicDetailActivity extends Activity {
                             if (dler.enqueue(t)) added++;
                         }
                         Toast.makeText(ComicDetailActivity.this,
-                                "已加入 " + added + " 章，切到书架可查看", Toast.LENGTH_SHORT).show();
+                                "已加入 " + added + " 章，可在「下载」页查看进度", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -276,6 +397,7 @@ public class ComicDetailActivity extends Activity {
         Intent i = new Intent(this, ReaderActivity.class);
         i.putExtra("pw", pw);
         i.putExtra("comic_name", comicName);
+        i.putExtra("cover", cover);
         i.putExtra("index", idx);
         if (idx >= 0 && idx < chapters.size()) {
             i.putExtra("chapter_name", chapters.get(idx).name);
@@ -294,45 +416,78 @@ public class ComicDetailActivity extends Activity {
                 Downloader.safe(comicName)), Downloader.safe(c.name)).getAbsolutePath());
         i.putExtra("title", comicName + " · " + c.name);
         i.putExtra("comic_name", comicName);
+        i.putExtra("cover", cover);
         i.putExtra("chapter_name", c.name);
         startActivity(i);
     }
 
-    /** 章节列表适配器 */
-    class ChapterAdapter extends BaseAdapter {
-        public int getCount() { return chapters.size(); }
-        public Object getItem(int i) { return chapters.get(i); }
-        public long getItemId(int i) { return i; }
+    // ------------------------------------------------------------ 章节网格
 
-        public View getView(int pos, View cv, ViewGroup parent) {
-            LinearLayout row;
+    class ChapterGridAdapter extends BaseAdapter {
+        public int getCount() { return (visibleCount() + 1) / 2; }
+        public Object getItem(int row) { return chapters.get(row * 2); }
+        public long getItemId(int row) { return row; }
+
+        public View getView(int row, View cv, ViewGroup parent) {
+            LinearLayout line;
+            TextView[] chips;
             if (cv == null) {
-                row = Ui.horizontal(ComicDetailActivity.this);
-                row.setPadding(Ui.dp(ComicDetailActivity.this, 16), Ui.dp(ComicDetailActivity.this, 13),
-                        Ui.dp(ComicDetailActivity.this, 16), Ui.dp(ComicDetailActivity.this, 13));
-                row.setBackgroundColor(Ui.CARD);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                TextView name = Ui.text(ComicDetailActivity.this, "", 14.5f, Ui.TEXT, false);
-                name.setTag("n");
-                row.addView(name, new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                TextView st = Ui.text(ComicDetailActivity.this, "", 11.5f, Ui.TEXT2, false);
-                st.setTag("s");
-                row.addView(st);
-                cv = row;
-            }
-            Api.Chapter c = chapters.get(pos);
-            ((TextView) cv.findViewWithTag("n")).setText(c.name);
-            TextView st = cv.findViewWithTag("s");
-            int local = localCount(c);
-            if (local > 0) {
-                st.setText("已下载 " + local + " 张");
-                st.setTextColor(Ui.SUCCESS);
-            } else if (c.size > 0) {
-                st.setText(c.size + " 张");
-                st.setTextColor(Ui.TEXT2);
+                line = Ui.horizontal(ComicDetailActivity.this);
+                line.setPadding(0, Ui.dp(ComicDetailActivity.this, 3), 0, Ui.dp(ComicDetailActivity.this, 3));
+                line.setBackgroundColor(Ui.BG);
+                chips = new TextView[2];
+                for (int k = 0; k < 2; k++) {
+                    TextView t = Ui.text(ComicDetailActivity.this, "", 13, Ui.TEXT, false);
+                    t.setGravity(Gravity.CENTER);
+                    t.setSingleLine(true);
+                    t.setPadding(Ui.dp(ComicDetailActivity.this, 8), Ui.dp(ComicDetailActivity.this, 12),
+                            Ui.dp(ComicDetailActivity.this, 8), Ui.dp(ComicDetailActivity.this, 12));
+                    t.setBackground(Ui.round(Color.parseColor("#F2F3F8"), 12, ComicDetailActivity.this));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    lp.leftMargin = Ui.dp(ComicDetailActivity.this, 4);
+                    lp.rightMargin = Ui.dp(ComicDetailActivity.this, 4);
+                    line.addView(t, lp);
+                    chips[k] = t;
+                }
+                line.setTag(chips);
+                cv = line;
             } else {
-                st.setText("");
+                line = (LinearLayout) cv;
+                chips = (TextView[]) line.getTag();
+            }
+
+            for (int k = 0; k < 2; k++) {
+                final int idx = row * 2 + k;
+                TextView t = chips[k];
+                if (idx >= visibleCount()) {
+                    t.setVisibility(View.INVISIBLE);
+                    t.setOnClickListener(null);
+                    continue;
+                }
+                t.setVisibility(View.VISIBLE);
+                Api.Chapter c = chapters.get(idx);
+                boolean done = localMap.containsKey(c.uuid);
+                boolean current = c.name.equals(Prefs.lastChapter(ComicDetailActivity.this, comicName));
+                String prefix = done ? "✓ " : (current ? "▶ " : "");
+                t.setText(prefix + c.name);
+                if (done) {
+                    t.setTextColor(Color.parseColor("#7A8296"));
+                    t.setBackground(Ui.round(Color.parseColor("#EBEDF4"), 12, ComicDetailActivity.this));
+                    t.setTypeface(null, Typeface.NORMAL);
+                } else if (current) {
+                    t.setTextColor(Ui.PRIMARY);
+                    t.setBackground(Ui.roundStroke(Color.parseColor("#FFFFFF"), 12,
+                            Color.parseColor("#B9B0FF"), ComicDetailActivity.this));
+                    t.setTypeface(null, Typeface.BOLD);
+                } else {
+                    t.setTextColor(Ui.TEXT);
+                    t.setBackground(Ui.round(Color.parseColor("#F2F3F8"), 12, ComicDetailActivity.this));
+                    t.setTypeface(null, Typeface.NORMAL);
+                }
+                t.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) { showChapterMenu(idx); }
+                });
             }
             return cv;
         }

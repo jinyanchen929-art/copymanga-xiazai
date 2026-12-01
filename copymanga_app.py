@@ -59,9 +59,124 @@ _HAS_CURL = _CURL_EXE is not None
 # ============================================================
 # Config
 # ============================================================
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_gui_config.json")
 READING_PROGRESS_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_reading_progress.json")
+LOCAL_FAVS_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_local_favs.json")
+READING_HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".copymanga_reading_history.json")
+_FAV_CHANGED_CB = None
+
+
+def _load_json_list(path):
+    """读取 JSON 数组文件，失败返回空列表"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_json_list(path, data):
+    """原子写入 JSON 数组（先写临时文件再替换）"""
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _fav_key(comic):
+    if not isinstance(comic, dict):
+        return ""
+    return str(comic.get("path_word") or comic.get("pathWord") or comic.get("name") or "").strip()
+
+
+def local_favs():
+    """本地收藏列表（新→旧）"""
+    return _load_json_list(LOCAL_FAVS_FILE)
+
+
+def is_local_fav(comic):
+    k = _fav_key(comic)
+    if not k:
+        return False
+    name = str(comic.get("name", ""))
+    for x in local_favs():
+        if x.get("path_word") == k or (not x.get("path_word") and x.get("name") == name):
+            return True
+    return False
+
+
+def toggle_local_fav(comic):
+    """收藏/取消收藏，返回操作后是否已收藏"""
+    items = local_favs()
+    k = _fav_key(comic)
+    name = str(comic.get("name", ""))
+    removed = False
+    for i, x in enumerate(items):
+        if x.get("path_word") == k or (not x.get("path_word") and x.get("name") == name):
+            del items[i]
+            removed = True
+            break
+    if not removed:
+        cover = ""
+        for f in ("cover", "cover_url", "image", "coverUrl"):
+            v = comic.get(f)
+            if isinstance(v, str) and v.strip():
+                cover = v.strip()
+                break
+        if cover.startswith("//"):
+            cover = "https:" + cover
+        items.insert(0, {
+            "name": name,
+            "path_word": str(comic.get("path_word", "") or ""),
+            "cover": cover,
+            "author": field_list(comic, "author"),
+            "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+    _save_json_list(LOCAL_FAVS_FILE, items[:500])
+    global _FAV_CHANGED_CB
+    if callable(_FAV_CHANGED_CB):
+        try:
+            _FAV_CHANGED_CB()
+        except Exception:
+            pass
+    return not removed
+
+
+def reading_history():
+    return _load_json_list(READING_HISTORY_FILE)
+
+
+def record_reading_history(comic_name, path_word, chapter, page, total, local=False):
+    """写入/更新一条阅读记录（同一漫画同一章只保留最新）"""
+    try:
+        if not comic_name or not chapter:
+            return
+        items = reading_history()
+        key = str(path_word or comic_name).strip()
+        for i, x in enumerate(items):
+            if x.get("key") == key and x.get("chapter") == chapter:
+                del items[i]
+                break
+        items.insert(0, {
+            "key": key,
+            "comic": comic_name,
+            "path_word": str(path_word or ""),
+            "chapter": chapter,
+            "page": int(page or 0),
+            "total": int(total or 0),
+            "local": bool(local),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        _save_json_list(READING_HISTORY_FILE, items[:300])
+    except Exception:
+        pass
+
+
 
 
 def _load_reading_progress():
@@ -1455,25 +1570,56 @@ class API:
 
     RANK_HOSTS = ("https://www.copy20.com", "https://copy20.com",
                   "https://www.2026copy.com", "https://www.copy4000.com")
+    # 最近一次成功的镜像（进程内共享，下次直接优先用它）
+    _rank_host_ok = None
 
     def ranks_html(self, channel="male", table="day"):
-        """从网页排行榜抓取（API 限流/不区分频道时回退）。
-        与网页一致：/rank?type=male|female&table=day|week|month；多镜像轮询。"""
+        """从网页排行榜抓取（API 不区分频道时的唯一可靠来源）。
+        与网页一致：/rank?type=male|female&table=day|week|month。
+        优化：4 个镜像**并行**抓取，谁先成功用谁；成功的镜像会被记住，下次优先。"""
         if not _HAS_CURL:
             return []
-        html = ""
-        for host in self.RANK_HOSTS:
+        hosts = list(self.RANK_HOSTS)
+        pref = API._rank_host_ok
+        if pref in hosts:
+            hosts.remove(pref)
+            hosts.insert(0, pref)
+
+        def fetch(host):
             url = f"{host}/rank?type={channel}&table={table}"
             try:
-                cmd = [_CURL_EXE, "-s", "-L", "--max-time", "15",
+                cmd = [_CURL_EXE, "-s", "-L", "--max-time", "8",
                        "-H", f"User-Agent: {UA}", "-H", "Accept: text/html", url]
-                html = subprocess.run(cmd, capture_output=True, text=True,
-                                      encoding="utf-8", errors="replace", timeout=20,
-                                      creationflags=subprocess.CREATE_NO_WINDOW).stdout
+                out = subprocess.run(cmd, capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=12,
+                                     creationflags=subprocess.CREATE_NO_WINDOW).stdout
             except Exception:
-                html = ""
-            if html and 'class="col-4"' in html:
-                break
+                return None, ""
+            if out and 'class="col-4"' in out:
+                return host, out
+            return None, ""
+
+        html = ""
+        winner = None
+        ex = ThreadPoolExecutor(max_workers=len(hosts))
+        try:
+            futs = [ex.submit(fetch, h) for h in hosts]
+            for fut in as_completed(futs):
+                try:
+                    host, body = fut.result()
+                except Exception:
+                    continue
+                if body:
+                    winner, html = host, body
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+        finally:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:
+                pass
+        if winner:
+            API._rank_host_ok = winner
         if not html or 'class="col-4"' not in html:
             return []
         items = []
@@ -1511,22 +1657,19 @@ class API:
 
     def ranks(self, dt="day", off=0, channel="male"):
         """排行榜：channel=male/female，dt=day/week/month。
-        优先 API（type=频道），失败或为空 → 网页回退。"""
+
+        说明：官方 /ranks 接口不区分男女频（type 参数被忽略），且多域名回退会
+        逐个等待超时（曾导致切换要 20s+）。因此首页直接走**并行网页镜像**，
+        既准确又快；翻页时才用接口。"""
         ch = "female" if str(channel).lower() in ("female", "f", "2", "女", "女频") else "male"
         if off == 0:
-            try:
-                r = self._fallback_get("/ranks", params={
-                    "date_type": dt, "limit": PAGE_SIZE, "offset": 0,
-                    "_update": "true", "type": ch})
-                lst = (r or {}).get("list") or []
-                if lst:
-                    return r
-            except Exception:
-                pass
             return {"list": self.ranks_html(ch, dt), "total": 50, "offset": 0}
-        return self._fallback_get("/ranks", params={
-            "date_type": dt, "limit": PAGE_SIZE, "offset": off,
-            "_update": "true", "type": ch})
+        try:
+            return self._fallback_get("/ranks", params={
+                "date_type": dt, "limit": PAGE_SIZE, "offset": off,
+                "_update": "true", "type": ch})
+        except Exception:
+            return {"list": [], "total": 50, "offset": off}
     
     def tags(self):
         return self.get("/h5/filterIndex/comic/tags", params={"type": "1"})
@@ -1784,6 +1927,15 @@ class DetailWindow(tk.Toplevel):
         # ---- Header ----
         hf = ttk.Frame(self, padding=10)
         hf.pack(fill=tk.X)
+        # 本地收藏按钮（右上角，不依赖登录）
+        try:
+            self._fav_btn = ttk.Button(
+                hf, width=11,
+                text="⭐ 已收藏" if is_local_fav(comic) else "☆ 收藏",
+                command=self._toggle_fav)
+            self._fav_btn.pack(side=tk.RIGHT, anchor=tk.N, padx=(8, 0))
+        except Exception:
+            self._fav_btn = None
         name = comic.get("name", "??"); author = field_list(comic, "author")
         ttk.Label(hf, text=name, font=("Microsoft YaHei UI", 13, "bold")).pack(anchor=tk.W)
         ttk.Label(hf, text=f"作者：{author}", foreground="#666").pack(anchor=tk.W)
@@ -1948,6 +2100,15 @@ class DetailWindow(tk.Toplevel):
             lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
             self.ch_tree.selection_set(children[lo:hi + 1])
         except (ValueError, IndexError):
+            pass
+
+    def _toggle_fav(self):
+        """本地收藏 / 取消收藏（写 ~/.copymanga_local_favs.json）"""
+        try:
+            now = toggle_local_fav(self.comic)
+            if getattr(self, "_fav_btn", None) is not None:
+                self._fav_btn.config(text="⭐ 已收藏" if now else "☆ 收藏")
+        except Exception:
             pass
 
     def _on_sel_change(self, event):
@@ -4904,15 +5065,21 @@ class MangaReader(tk.Toplevel):
             ch_key = self._get_chapter_key()
             if comic_name not in self._reading_progress:
                 self._reading_progress[comic_name] = {}
+            ch_name = (self.chapters[self.current_idx].get("name", "")
+                       if 0 <= self.current_idx < len(self.chapters) else "")
             self._reading_progress[comic_name][ch_key] = {
                 "page": self._page_idx,
                 "total": self._total_pages,
-                "chapter_name": (self.chapters[self.current_idx].get("name", "")
-                                  if self.current_idx < len(self.chapters) else ""),
+                "chapter_name": ch_name,
                 "chapter_idx": self.current_idx,
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
             _save_reading_progress(self._reading_progress)
+            # 本地阅读记录（桌面端「我的」页可查看 / 继续）
+            if ch_name:
+                record_reading_history(comic_name, self.comic.get("path_word", ""),
+                                       ch_name, self._page_idx, self._total_pages,
+                                       local=getattr(self, "_is_local_mode", False))
         except Exception:
             pass
     
@@ -5861,6 +6028,11 @@ class App:
     # UI Builder
     # ================================================================
     def _build_ui(self):
+        self._preview_cache = {}          # 封面 url -> PhotoImage
+        self._preview_photos = []         # 强引用，避免被 GC 回收
+        self._rank_cache = {}             # (channel, period) -> (items, ts)
+        self._rank_gen = 0                # 排行榜请求时序号，丢弃过期结果
+
         self.nb = ttk.Notebook(self.root)
         self.nb.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 0))
 
@@ -5870,7 +6042,13 @@ class App:
         self.dl_page_frame = self._page_download()
         self.nb.add(self.dl_page_frame, text="下载")
         self.nb.add(self._page_local(), text="本地库存")
+        self.nb.add(self._page_mine(), text="我的")
         self.nb.add(self._page_settings(), text="设置")
+
+        # 收藏变更 → 自动刷新「我的」页
+        global _FAV_CHANGED_CB
+        _FAV_CHANGED_CB = self._refresh_mine_lists
+        self.nb.bind("<<NotebookTabChanged>>", self._on_main_tab_changed, add="+")
 
         # status bar
         sf = ttk.Frame(self.root, padding=(8, 4))
@@ -5880,6 +6058,13 @@ class App:
 
     def _status(self, msg):
         self.status_var.set(msg)
+
+    def _on_main_tab_changed(self, event):
+        try:
+            if self.nb.index(self.nb.select()) == self.nb.index(self._mine_sub.master):
+                self._refresh_mine_lists()
+        except Exception:
+            pass
 
     # ================================================================
     # Reusable comic tree builder
@@ -5920,7 +6105,7 @@ class App:
         self._comic_data[iid] = item
         return iid
 
-    def _populate(self, tree, items, start=1):
+    def _populate(self, tree, items, start=1, enrich=True):
         for iid in tree.get_children():
             self._comic_data.pop(iid, None)
             tree.delete(iid)
@@ -5928,8 +6113,11 @@ class App:
         for i, item in enumerate(items):
             iid = self._insert_row(tree, start + i, item)
             iids.append(iid)
-        # 后台增强：对缺少完整元数据的条目，异步调用 comic_detail 补充
-        self._enrich_list_data(tree, items, iids)
+        # 后台增强：对缺少完整元数据的条目，异步调用 comic_detail 补充。
+        # 排行榜数据来自网页 HTML，已有 名称/作者/热度，无需逐条补详情（50 条 = 50 次请求，
+        # 正是切换排行榜卡顿的主因），这里直接跳过。
+        if enrich:
+            self._enrich_list_data(tree, items, iids)
 
     def _extract_meta(self, comic_obj):
         """从 comic 对象（列表项或 comic_detail 响应）提取标准化的元数据字典。
@@ -6176,6 +6364,190 @@ class App:
     # ================================================================
     # Page Settings (last tab)
     # ================================================================
+    # ================================================================
+    # 我的：本地收藏 + 阅读记录
+    # ================================================================
+    def _page_mine(self):
+        outer = ttk.Frame(self.nb, padding=10)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+
+        sub = ttk.Notebook(outer)
+        sub.grid(row=0, column=0, sticky="nsew")
+        self._mine_sub = sub
+
+        # ---------- 我的收藏 ----------
+        f1 = ttk.Frame(sub, padding=8)
+        f1.columnconfigure(0, weight=1)
+        f1.rowconfigure(1, weight=1)
+        b1 = ttk.Frame(f1)
+        b1.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(b1, text="📖 打开详情", command=self._mine_open_fav, width=12).pack(side=tk.LEFT)
+        ttk.Button(b1, text="移除收藏", command=self._mine_remove_fav, width=10).pack(side=tk.LEFT, padx=6)
+        ttk.Button(b1, text="刷新", command=self._refresh_mine_lists, width=7).pack(side=tk.LEFT)
+        self.lbl_fav_count = ttk.Label(b1, text="", foreground="#888")
+        self.lbl_fav_count.pack(side=tk.LEFT, padx=12)
+
+        cols1 = ("name", "author", "time")
+        self.tree_myfav = ttk.Treeview(f1, columns=cols1, show="headings", selectmode="browse")
+        for c, w, txt in (("name", 320, "漫画名"), ("author", 180, "作者"), ("time", 160, "收藏时间")):
+            self.tree_myfav.heading(c, text=txt)
+            self.tree_myfav.column(c, width=w, anchor=tk.W if c != "time" else tk.CENTER)
+        vs1 = ttk.Scrollbar(f1, orient=tk.VERTICAL, command=self.tree_myfav.yview)
+        self.tree_myfav.configure(yscrollcommand=vs1.set)
+        self.tree_myfav.grid(row=1, column=0, sticky="nsew")
+        vs1.grid(row=1, column=1, sticky="ns")
+        self.tree_myfav.bind("<Double-1>", lambda e: self._mine_open_fav())
+        self.tree_myfav.bind("<Button-3>", self._mine_fav_rightclick)
+        sub.add(f1, text="我的收藏")
+
+        # ---------- 阅读记录 ----------
+        f2 = ttk.Frame(sub, padding=8)
+        f2.columnconfigure(0, weight=1)
+        f2.rowconfigure(1, weight=1)
+        b2 = ttk.Frame(f2)
+        b2.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(b2, text="▶ 继续阅读", command=self._mine_open_hist, width=12).pack(side=tk.LEFT)
+        ttk.Button(b2, text="移除选中", command=self._mine_remove_hist, width=10).pack(side=tk.LEFT, padx=6)
+        ttk.Button(b2, text="清空历史", command=self._mine_clear_hist, width=9).pack(side=tk.LEFT)
+        ttk.Button(b2, text="刷新", command=self._refresh_mine_lists, width=7).pack(side=tk.LEFT, padx=6)
+        self.lbl_hist_count = ttk.Label(b2, text="", foreground="#888")
+        self.lbl_hist_count.pack(side=tk.LEFT, padx=12)
+
+        cols2 = ("comic", "chapter", "progress", "time")
+        self.tree_myhist = ttk.Treeview(f2, columns=cols2, show="headings", selectmode="browse")
+        for c, w, txt in (("comic", 250, "漫画"), ("chapter", 220, "章节"),
+                          ("progress", 110, "进度"), ("time", 160, "阅读时间")):
+            self.tree_myhist.heading(c, text=txt)
+            self.tree_myhist.column(c, width=w,
+                                    anchor=tk.CENTER if c in ("progress", "time") else tk.W)
+        vs2 = ttk.Scrollbar(f2, orient=tk.VERTICAL, command=self.tree_myhist.yview)
+        self.tree_myhist.configure(yscrollcommand=vs2.set)
+        self.tree_myhist.grid(row=1, column=0, sticky="nsew")
+        vs2.grid(row=1, column=1, sticky="ns")
+        self.tree_myhist.bind("<Double-1>", lambda e: self._mine_open_hist())
+        sub.add(f2, text="阅读记录")
+
+        self._mine_fav_map = {}
+        self._mine_hist_map = {}
+        self._refresh_mine_lists()
+        return outer
+
+    def _refresh_mine_lists(self):
+        if not hasattr(self, "tree_myfav"):
+            return
+        # 收藏
+        favs = local_favs()
+        self._mine_fav_map = {}
+        for iid in self.tree_myfav.get_children():
+            self.tree_myfav.delete(iid)
+        for i, x in enumerate(favs):
+            iid = self.tree_myfav.insert("", tk.END, values=(
+                x.get("name", ""), x.get("author", ""), x.get("added_at", "")))
+            self._mine_fav_map[iid] = x
+        self.lbl_fav_count.config(text=f"共 {len(favs)} 部")
+
+        # 历史
+        hist = reading_history()
+        self._mine_hist_map = {}
+        for iid in self.tree_myhist.get_children():
+            self.tree_myhist.delete(iid)
+        for x in hist:
+            total = int(x.get("total", 0) or 0)
+            page = int(x.get("page", 0) or 0)
+            prog = f"{page + 1}/{total}" if total > 0 else f"第 {page + 1} 页"
+            mark = "📁 " if x.get("local") else ""
+            iid = self.tree_myhist.insert("", tk.END, values=(
+                mark + x.get("comic", ""), x.get("chapter", ""), prog, x.get("updated_at", "")))
+            self._mine_hist_map[iid] = x
+        self.lbl_hist_count.config(text=f"共 {len(hist)} 条")
+
+    def _open_comic_detail(self, comic):
+        try:
+            _sync_enrich_comic_meta(self.api, comic)
+        except Exception:
+            pass
+        DetailWindow(self.root, self.api, comic, None, self.add_dl, self.download_dir,
+                     reader_mode=self.reader_mode.get(), reader_zoom=self.reader_zoom.get(),
+                     on_reader_change=self._on_reader_setting_changed)
+
+    def _mine_open_fav(self):
+        sel = self.tree_myfav.selection()
+        if not sel:
+            return
+        x = self._mine_fav_map.get(sel[0])
+        if not x:
+            return
+        if not x.get("path_word"):
+            messagebox.showinfo("提示", "该收藏缺少 path_word，无法打开在线详情")
+            return
+        self._open_comic_detail({"name": x.get("name", ""), "path_word": x.get("path_word", ""),
+                                 "cover": x.get("cover", ""),
+                                 "author": [{"name": x.get("author", "")}] if x.get("author") else []})
+
+    def _mine_remove_fav(self):
+        sel = self.tree_myfav.selection()
+        if not sel:
+            return
+        x = self._mine_fav_map.get(sel[0])
+        if not x:
+            return
+        items = [v for v in local_favs()
+                 if not (v.get("path_word") == x.get("path_word")
+                         and v.get("name") == x.get("name"))]
+        _save_json_list(LOCAL_FAVS_FILE, items)
+        self._refresh_mine_lists()
+        self._status("已移除收藏")
+
+    def _mine_fav_rightclick(self, event):
+        row = self.tree_myfav.identify_row(event.y)
+        if not row:
+            return
+        self.tree_myfav.selection_set(row)
+        x = self._mine_fav_map.get(row) or {}
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="📖 打开详情", command=self._mine_open_fav)
+        menu.add_command(label="移除收藏", command=self._mine_remove_fav)
+        menu.add_separator()
+        menu.add_command(label="📋 复制漫画名",
+                         command=lambda n=x.get("name", ""): (
+                             self.root.clipboard_clear(), self.root.clipboard_append(n),
+                             self._status(f"已复制: {n[:30]}")))
+        menu.post(event.x_root, event.y_root)
+
+    def _mine_open_hist(self):
+        sel = self.tree_myhist.selection()
+        if not sel:
+            return
+        x = self._mine_hist_map.get(sel[0])
+        if not x:
+            return
+        if x.get("path_word"):
+            self._open_comic_detail({"name": x.get("comic", ""),
+                                     "path_word": x.get("path_word", "")})
+        else:
+            messagebox.showinfo("提示", "这条记录没有 path_word，无法打开在线详情\n（本地阅读记录可直接在「本地库存」里打开）")
+
+    def _mine_remove_hist(self):
+        sel = self.tree_myhist.selection()
+        if not sel:
+            return
+        x = self._mine_hist_map.get(sel[0])
+        if not x:
+            return
+        items = [v for v in reading_history()
+                 if not (v.get("key") == x.get("key") and v.get("chapter") == x.get("chapter"))]
+        _save_json_list(READING_HISTORY_FILE, items)
+        self._refresh_mine_lists()
+        self._status("已移除阅读记录")
+
+    def _mine_clear_hist(self):
+        if not messagebox.askyesno("确认", "清空全部阅读记录？", parent=self.root):
+            return
+        _save_json_list(READING_HISTORY_FILE, [])
+        self._refresh_mine_lists()
+        self._status("阅读记录已清空")
+
     def _page_settings(self):
         # ===== 可滚动设置页 =====
         outer = ttk.Frame(self.nb)
@@ -7199,6 +7571,9 @@ class App:
                            activebackground="#EEE9FF", bd=1, relief="solid",
                            command=lambda: self._load_ranks(0)).pack(side=tk.LEFT, padx=(0, 4))
 
+        ttk.Button(bar3, text="🔄 刷新", width=8,
+                   command=self._refresh_ranks).pack(side=tk.RIGHT, padx=(6, 0))
+
         self.tree_ranks, c3 = self._make_tree(f3)
         c3.grid(row=1, column=0, sticky="nsew")
         self.tree_ranks.bind("<<TreeviewSelect>>", lambda e: self._show_preview(e, self.tree_ranks))
@@ -7222,12 +7597,16 @@ class App:
 
     def _on_disc_tab(self, event):
         idx = event.widget.index(event.widget.select())
+        # 已经加载过就不再重复请求（避免每次切 Tab 都清空重建、同时刷 20~50 个封面）
         if idx == 0:
-            self._load_newest()
+            if not self.tree_newest.get_children():
+                self._load_newest()
         elif idx == 1:
-            self._load_recs()
+            if not self.tree_recs.get_children():
+                self._load_recs()
         elif idx == 2:
-            self._load_ranks()
+            if not self.tree_ranks.get_children():
+                self._load_ranks()
 
     def _load_discover(self):
         self._load_newest()
@@ -7255,31 +7634,58 @@ class App:
                 self.root.after(0, lambda e=e: self._status(f"加载失败: {e}"))
         threading.Thread(target=w, daemon=True).start()
 
-    def _load_ranks(self, offset=0):
+    def _rank_key(self):
         ch = self.rank_channel.get() if hasattr(self, "rank_channel") else "male"
         pd = self.rank_period.get() if hasattr(self, "rank_period") else "day"
+        return (ch, pd)
+
+    def _refresh_ranks(self):
+        """手动刷新：清掉当前频道缓存后重载"""
+        self._rank_cache.pop(self._rank_key(), None)
+        self._load_ranks(0, force=True)
+
+    def _load_ranks(self, offset=0, force=False):
+        ch, pd = self._rank_key()
         ch_cn = "男频" if ch == "male" else "女频"
         pd_cn = {"day": "日榜", "week": "周榜", "month": "月榜"}.get(pd, pd)
-        self._status(f"正在加载 {ch_cn}·{pd_cn} ...")
+
+        # 命中缓存 → 立即渲染，切换零等待
+        cached = self._rank_cache.get((ch, pd))
+        if not force and cached and (time.time() - cached[1] < 600):
+            self._populate(self.tree_ranks, cached[0], start=1, enrich=False)
+            self._apply_rank_tags()
+            self._status(f"{ch_cn}·{pd_cn}：{len(cached[0])} 条（缓存）")
+            return
+
+        self._status(f"正在加载{ch_cn}{pd_cn}...")
+        self._rank_gen += 1
+        gen = self._rank_gen
+
         def w():
             try:
                 raw = self.api.ranks(pd, offset, ch).get("list", [])
                 items = [r.get("comic", r) for r in raw]
-                def apply():
-                    self._populate(self.tree_ranks, items, start=offset + 1)
-                    kids = self.tree_ranks.get_children()
-                    for i, tag in enumerate(("rank1", "rank2", "rank3")):
-                        if offset == 0 and i < len(kids):
-                            self.tree_ranks.item(kids[i], tags=(tag,))
-                    self._status(f"{ch_cn}·{pd_cn}：已加载 {len(items)} 条")
-                self.root.after(0, apply)
             except Exception as e:
                 self.root.after(0, lambda e=e: self._status(f"加载失败: {e}"))
+                return
+
+            def apply():
+                if gen != self._rank_gen:
+                    return  # 用户已经切到别的频道，丢弃过期结果
+                self._rank_cache[(ch, pd)] = (items, time.time())
+                self._populate(self.tree_ranks, items, start=offset + 1, enrich=False)
+                self._apply_rank_tags()
+                self._status(f"{ch_cn}·{pd_cn}：已加载 {len(items)} 条")
+            self.root.after(0, apply)
         threading.Thread(target=w, daemon=True).start()
 
-    # ================================================================
-    # Page 2 - Search
-    # ================================================================
+    def _apply_rank_tags(self):
+        """前三名金/银/铜配色"""
+        kids = self.tree_ranks.get_children()
+        for i, tag in enumerate(("rank1", "rank2", "rank3")):
+            if i < len(kids):
+                self.tree_ranks.item(kids[i], tags=(tag,))
+
     def _page_search(self):
         f = ttk.Frame(self.nb, padding=10)
         f.columnconfigure(0, weight=1)
@@ -7686,107 +8092,186 @@ class App:
     # Thumbnail Preview Panel (shared)
     # ================================================================
     def _make_preview_panel(self, parent):
-        """Create a thumbnail preview panel"""
-        frame = ttk.Frame(parent, width=155)
+        """缩略图预览面板（封面 + 元信息）。
+
+        关键点：把内部控件引用直接挂在 frame 上（_pv_label / _pv_info / _pv_mark），
+        这样 _show_preview 不需要靠 winfo_children() 顺序去猜，避免把工具条当成预览面板。
+        """
+        frame = ttk.Frame(parent, width=166)
         frame.pack_propagate(False)
 
-        # cover placeholder
-        self._preview_img_label = {}  # per-page references dict
-        lbl = ttk.Label(frame, text="缩略图预览\n\n点击列表查看", anchor=tk.CENTER,
-                        background="#f0f0f0", foreground="#999",
+        holder = ttk.Frame(frame, height=THUMB_SIZE[1] + 8)
+        holder.pack(fill=tk.X)
+        holder.pack_propagate(False)
+        lbl = ttk.Label(holder, text="缩略图预览\n\n点击列表查看", anchor=tk.CENTER,
+                        background="#f0f0f0", foreground="#999", justify=tk.CENTER,
                         font=("Microsoft YaHei UI", 9))
-        lbl.pack(fill=tk.X, pady=(0, 4))
+        lbl.pack(fill=tk.BOTH, expand=True)
 
-        # info labels (6行: 名称/作者/状态/热度/题材/别名)
+        # info labels: 名称/作者/状态/热度/题材/别名
         info_frame = ttk.Frame(frame)
-        info_frame.pack(fill=tk.X)
-        name_lbl = ttk.Label(info_frame, text="", wraplength=150,
-                             font=("Microsoft YaHei UI", 9, "bold"))
-        name_lbl.pack(anchor=tk.W)
-        author_lbl = ttk.Label(info_frame, text="", wraplength=150,
-                               foreground="#666", font=("Microsoft YaHei UI", 8))
-        author_lbl.pack(anchor=tk.W)
-        status_lbl = ttk.Label(info_frame, text="", wraplength=150,
-                               foreground="#888", font=("Microsoft YaHei UI", 8))
-        status_lbl.pack(anchor=tk.W)
-        hot_lbl = ttk.Label(info_frame, text="", wraplength=150,
-                            foreground="#e65100", font=("Microsoft YaHei UI", 8))
-        hot_lbl.pack(anchor=tk.W)
-        tags_lbl = ttk.Label(info_frame, text="", wraplength=150,
-                             foreground="#7b1fa2", font=("Microsoft YaHei UI", 8))
-        tags_lbl.pack(anchor=tk.W)
-        alias_lbl = ttk.Label(info_frame, text="", wraplength=150,
-                              foreground="#00695c", font=("Microsoft YaHei UI", 8))
-        alias_lbl.pack(anchor=tk.W)
+        info_frame.pack(fill=tk.X, pady=(6, 0))
+        specs = [("", ("Microsoft YaHei UI", 9, "bold"), None),
+                 ("", ("Microsoft YaHei UI", 8), "#666"),
+                 ("", ("Microsoft YaHei UI", 8), "#888"),
+                 ("", ("Microsoft YaHei UI", 8), "#e65100"),
+                 ("", ("Microsoft YaHei UI", 8), "#7b1fa2"),
+                 ("", ("Microsoft YaHei UI", 8), "#00695c")]
+        for text, font, fg in specs:
+            kw = {"text": text, "wraplength": 158, "font": font}
+            if fg:
+                kw["foreground"] = fg
+            ttk.Label(info_frame, **kw).pack(anchor=tk.W)
 
+        frame._pv_mark = True
+        frame._pv_label = lbl
+        frame._pv_info = info_frame
         return frame
 
+    def _find_preview_panel(self, tree):
+        """在列表所在容器里按标记查找预览面板（支持任意嵌套顺序）"""
+        try:
+            area = tree.master.master
+        except Exception:
+            return None
+        for child in area.winfo_children():
+            if getattr(child, "_pv_mark", False):
+                return child
+        return None
+
+    @staticmethod
+    def _cover_url(comic):
+        """归一化封面地址：补 https: / 域名前缀，兼容 cover_url 等字段"""
+        if not isinstance(comic, dict):
+            return ""
+        url = ""
+        for k in ("cover", "cover_url", "image", "coverUrl"):
+            v = comic.get(k)
+            if isinstance(v, str) and v.strip():
+                url = v.strip()
+                break
+        if not url:
+            inner = comic.get("comic")
+            if isinstance(inner, dict):
+                return App._cover_url(inner)
+            return ""
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            url = "https://www.copy20.com" + url
+        return url
+
+    def _update_preview_text(self, panel, comic):
+        info = getattr(panel, "_pv_info", None)
+        if info is None:
+            return
+        kids = info.winfo_children()
+        if len(kids) < 6:
+            return
+        try:
+            meta = self._extract_meta(comic)
+            kids[0].config(text=safe_str(comic.get("name", ""))[:20])
+            kids[1].config(text=field_list(comic, "author")[:20])
+            kids[2].config(text=f"状态: {meta['status']}" if meta["status"] else "")
+            kids[3].config(text=f"🔥 {meta['hot_str']}" if meta["hot_str"] else "")
+            kids[4].config(text=f"🏷 {meta['types_str']}" if meta["types_str"] else "")
+            kids[5].config(text=f"别名: {meta['alias_str'][:25]}" if meta["alias_str"] else "")
+        except Exception:
+            pass
+
     def _show_preview(self, event, tree):
-        """Load and display cover thumbnail when comic selected"""
+        """选中列表行 → 立即更新文字，异步（去抖 + 缓存 + 时序校验）加载封面"""
         sel = tree.selection()
         if not sel:
             return
         comic = self._get_comic(tree, sel[0])
         if not comic:
             return
-
-        # tree is inside container_frame (from _make_tree), container is inside main_area
-        container_frame = tree.master
-        main_area = container_frame.master
-        # look for the preview frame (the other child of main_area)
-        preview_frame = None
-        for child in main_area.winfo_children():
-            if isinstance(child, ttk.Frame) and child != container_frame:
-                preview_frame = child
-                break
-        if not preview_frame:
+        panel = self._find_preview_panel(tree)
+        if not panel:
             return
 
-        # get children: placeholder label + info frame
-        children = preview_frame.winfo_children()
-        placeholder = children[0] if len(children) > 0 else None
-        info_frame = children[1] if len(children) > 1 else None
+        # 文字部分同步更新，零延迟
+        self._update_preview_text(panel, comic)
 
-        # update info text
-        if info_frame:
-            info_kids = info_frame.winfo_children()
-            if len(info_kids) >= 5:
-                meta = self._extract_meta(comic)
-                info_kids[0].config(text=safe_str(comic.get("name", ""))[:20])
-                info_kids[1].config(text=field_list(comic, "author")[:20])
-                info_kids[2].config(text=f"状态: {meta['status']}" if meta["status"] else "")
-                info_kids[3].config(text=f"🔥 {meta['hot_str']}" if meta["hot_str"] else "")
-                info_kids[4].config(text=f"🏷 {meta['types_str']}" if meta["types_str"] else "")
-                # 别名（如果有第6个label则显示，否则复用现有）
-                if len(info_kids) >= 6 and meta["alias_str"]:
-                    info_kids[5].config(text=f"别名: {meta['alias_str'][:25]}")
-                elif len(info_kids) >= 6:
-                    info_kids[5].config(text="")
+        lbl = panel._pv_label
+        url = self._cover_url(comic)
+        if not url:
+            panel._pv_tok = getattr(panel, "_pv_tok", 0) + 1
+            lbl.config(image="", text="暂无封面")
+            return
 
-        # load cover image
-        cover_url = comic.get("cover", "")
-        if not cover_url:
+        cached = self._preview_cache.get(url)
+        if cached is not None:
+            panel._pv_tok = getattr(panel, "_pv_tok", 0) + 1
+            lbl.config(image=cached, text="")
+            return
+
+        # 防抖：用户快速上下扫列表时只对最后一次选择发请求
+        lbl.config(image="", text="加载中…")
+        old = getattr(panel, "_pv_pending", None)
+        if old:
+            try:
+                self.root.after_cancel(old)
+            except Exception:
+                pass
+        panel._pv_pending = self.root.after(90, lambda: self._load_preview_cover(panel, url))
+
+    def _load_preview_cover(self, panel, url):
+        panel._pv_pending = None
+        panel._pv_tok = getattr(panel, "_pv_tok", 0) + 1
+        tok = panel._pv_tok
+        try:
+            if not panel.winfo_exists():
+                return
+        except Exception:
             return
 
         def w():
-            try:
-                r = requests.get(cover_url, headers=BASE_HEADERS, timeout=15)
-                r.raise_for_status()
-                img = Image.open(BytesIO(r.content))
-                img = img.resize(THUMB_SIZE, Image.LANCZOS)
-                photo = ImageTk.PhotoImage(img)
-                self.root.after(0, lambda p=photo, pl=placeholder:
-                    pl.config(image=p, text="", compound=tk.CENTER) if pl else None)
-                # keep reference
-                if not hasattr(self, '_preview_photos'):
-                    self._preview_photos = []
-                self._preview_photos.append(photo)
-                # trim old references
-                if len(self._preview_photos) > 20:
-                    self._preview_photos = self._preview_photos[-10:]
-            except Exception:
-                pass
+            data = None
+            for hdr in (BASE_HEADERS,
+                        {"User-Agent": UA, "Referer": "https://www.copy20.com/",
+                         "Accept": "image/webp,image/*,*/*"}):
+                try:
+                    r = requests.get(url, headers=hdr, timeout=10)
+                    if r.status_code == 200 and r.content:
+                        data = r.content
+                        break
+                except Exception:
+                    continue
+            self.root.after(0, lambda: self._apply_preview(panel, tok, data, url))
+
         threading.Thread(target=w, daemon=True).start()
+
+    def _apply_preview(self, panel, tok, data, url):
+        # 期间用户已切到别的行 → 丢弃这次结果，避免"图错了"
+        if getattr(panel, "_pv_tok", 0) != tok:
+            return
+        try:
+            if not panel.winfo_exists():
+                return
+        except Exception:
+            return
+        lbl = panel._pv_label
+        if not data:
+            lbl.config(image="", text="封面加载失败")
+            return
+        try:
+            img = Image.open(BytesIO(data))
+            img = img.convert("RGB")
+            img.thumbnail((164, THUMB_SIZE[1]), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(img)
+        except Exception:
+            lbl.config(image="", text="封面解析失败")
+            return
+        if len(self._preview_cache) >= 80:
+            self._preview_cache.pop(next(iter(self._preview_cache)), None)
+        self._preview_cache[url] = photo
+        self._preview_photos.append(photo)
+        if len(self._preview_photos) > 160:
+            del self._preview_photos[:80]
+        lbl.config(image=photo, text="")
+
     # ================================================================
     def _page_favorites(self):
         f = ttk.Frame(self.nb, padding=10)

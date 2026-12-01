@@ -109,7 +109,9 @@ public class Prefs {
 
     // ---------- API 实例 ----------
     public static Api getApi(Context c) {
-        return new Api(hostName(c), hostUrl(c));
+        Api a = new Api(hostName(c), hostUrl(c));
+        a.rankHostPref = rankHost(c);
+        return a;
     }
 
     // ---------- 阅读进度 ----------
@@ -139,5 +141,23 @@ public class Prefs {
     public static boolean chapterFinished(Context c, String comic, String chapter) {
         int total = progressTotal(c, comic, chapter);
         return total > 0 && progressPage(c, comic, chapter) >= total - 1;
+    }
+
+    // ---------- 原始 KV（供 LocalStore 使用） ----------
+    public static String raw(Context c, String key, String def) {
+        return sp(c).getString(key, def);
+    }
+
+    public static void putRaw(Context c, String key, String value) {
+        sp(c).edit().putString(key, value).apply();
+    }
+
+    // ---------- 排行榜：上次可用的镜像站（加速二次加载） ----------
+    public static int rankHost(Context c) {
+        return sp(c).getInt("rank_host", 0);
+    }
+
+    public static void setRankHost(Context c, int idx) {
+        sp(c).edit().putInt("rank_host", idx).apply();
     }
 }

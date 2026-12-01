@@ -41,7 +41,7 @@ public class ReaderActivity extends Activity {
     private final ExecutorService net = Executors.newFixedThreadPool(1);
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    private String pw, comicName = "", localDir, title, chapterName = "";
+    private String pw, comicName = "", localDir, title, chapterName = "", coverUrl = "";
     private ArrayList<String> names = new ArrayList<>();
     private ArrayList<String> uuids = new ArrayList<>();
     private int index = 0;
@@ -65,6 +65,7 @@ public class ReaderActivity extends Activity {
         localDir = i.getStringExtra("local_dir");
         title = i.getStringExtra("title");
         chapterName = nz(i.getStringExtra("chapter_name"));
+        coverUrl = nz(i.getStringExtra("cover"));
         index = i.getIntExtra("index", 0);
         ArrayList<String> n1 = i.getStringArrayListExtra("chapter_names");
         ArrayList<String> u1 = i.getStringArrayListExtra("chapter_uuids");
@@ -278,6 +279,7 @@ public class ReaderActivity extends Activity {
             if (total <= 0) return;
             int page = Math.min(list.getFirstVisiblePosition(), total - 1);
             Prefs.saveProgress(this, comicName, ch, page, total);
+            LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, ch, page, total);
         } catch (Exception ignored) {
         }
     }
@@ -309,6 +311,10 @@ public class ReaderActivity extends Activity {
                             subTitleView.setText(names.get(idx) + " · " + urls.size() + " 页");
                             updateIndicator(0, urls.size());
                             restoreProgress(names.get(idx));
+                            LocalStore.recordHistory(ReaderActivity.this, comicName, nz(pw), coverUrl,
+                                    names.get(idx),
+                                    Prefs.progressPage(ReaderActivity.this, comicName, names.get(idx)),
+                                    urls.size());
                         }
                     });
                 } catch (final Exception e) {
@@ -354,6 +360,8 @@ public class ReaderActivity extends Activity {
         updateIndicator(0, urls.size());
         if (urls.isEmpty()) Toast.makeText(this, "本地没有图片", Toast.LENGTH_SHORT).show();
         restoreProgress(chapterName);
+        LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, chapterName,
+                Prefs.progressPage(this, comicName, chapterName), urls.size());
     }
 
     private void restoreProgress(String chapter) {

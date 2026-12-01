@@ -66,6 +66,10 @@ public class Api {
 
     private final String base;
     public final String hostName;
+    /** 上次可用的网页镜像下标（优先尝试） */
+    public int rankHostPref = 0;
+    /** 本次实际命中的镜像下标 */
+    public int lastRankHostIdx = -1;
 
     public Api(String hostName, String baseUrl) {
         this.hostName = hostName;
@@ -208,22 +212,14 @@ public class Api {
     }
 
     /** 排行榜：channel = male / female，dt = day / week / month。
-     *  仅请求当前域名（不走多域回退，避免长时间等待）；失败即回退网页解析。 */
+     *  官方 /ranks 接口不区分男女频（type 参数被忽略），只有网页榜单才准确，
+     *  所以首页直接走「多镜像并行抓网页」，最快 ~2s 且频道正确。 */
     public List<Comic> ranks(String channel, String dt, int offset) throws Exception {
         String ch = "female".equalsIgnoreCase(channel) ? "female" : "male";
         if (offset > 0) {
             JSONObject r = request("/ranks?date_type=" + dt + "&limit=" + PAGE_SIZE
                     + "&offset=" + offset + "&_update=true&type=" + ch);
             return parseComicList(r.optJSONArray("list"));
-        }
-        try {
-            JSONObject r = request("/ranks?date_type=" + dt + "&limit=" + PAGE_SIZE
-                    + "&offset=0&_update=true&type=" + ch);
-            List<Comic> list = parseComicList(r.optJSONArray("list"));
-            android.util.Log.i("CopyManga", "rank api " + ch + "/" + dt + " n=" + list.size());
-            if (!list.isEmpty()) return list;
-        } catch (Exception e) {
-            android.util.Log.i("CopyManga", "rank api fail: " + e.getMessage());
         }
         return ranksFromHtml(ch, dt);
     }
@@ -236,15 +232,40 @@ public class Api {
             "https://www.copy4000.com"
     };
 
-    /** 网页排行榜回退：解析 /rank?type=male|female&table=day|week|month（多镜像轮询） */
+    /** 网页排行榜：多镜像**并行**抓取，谁先成功用谁（单镜像最多等 8s）。 */
     public List<Comic> ranksFromHtml(String channel, String dt) {
-        for (String host : RANK_HOSTS) {
-            String html = fetchText(rankUrl(host, channel, dt));
-            android.util.Log.i("CopyManga", "rank html " + host + " " + channel + "/" + dt
-                    + " len=" + (html == null ? -1 : html.length()));
-            if (html == null) continue;
-            List<Comic> items = parseRankHtml(html);
-            if (!items.isEmpty()) return items;
+        final int n = RANK_HOSTS.length;
+        final int pref = Math.max(0, Math.min(n - 1, rankHostPref));
+        java.util.concurrent.ExecutorService ex =
+                java.util.concurrent.Executors.newFixedThreadPool(n);
+        java.util.List<java.util.concurrent.Future<List<Comic>>> futs = new ArrayList<>();
+        try {
+            for (int i = 0; i < n; i++) {
+                final int idx = (pref + i) % n;
+                final String host = RANK_HOSTS[idx];
+                futs.add(ex.submit(new java.util.concurrent.Callable<List<Comic>>() {
+                    public List<Comic> call() {
+                        String html = fetchText(rankUrl(host, channel, dt), 8000);
+                        if (html == null) return new ArrayList<>();
+                        List<Comic> l = parseRankHtml(html);
+                        android.util.Log.i("CopyManga", "rank html " + host + " "
+                                + channel + "/" + dt + " -> " + l.size());
+                        return l;
+                    }
+                }));
+            }
+            for (int i = 0; i < futs.size(); i++) {
+                try {
+                    List<Comic> l = futs.get(i).get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    if (!l.isEmpty()) {
+                        lastRankHostIdx = (pref + i) % n;
+                        return l;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } finally {
+            ex.shutdownNow();
         }
         return new ArrayList<>();
     }
@@ -288,12 +309,14 @@ public class Api {
     }
 
     /** 拉取纯文本（HTML） */
-    private String fetchText(String urlStr) {
+    private String fetchText(String urlStr) { return fetchText(urlStr, 12000); }
+
+    private String fetchText(String urlStr, int timeoutMs) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(urlStr).openConnection();
-            c.setConnectTimeout(12000);
-            c.setReadTimeout(20000);
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
             c.setRequestProperty("User-Agent", UA);
             c.setRequestProperty("Accept", "text/html");
             c.setRequestProperty("Accept-Encoding", "gzip");

@@ -51,7 +51,7 @@ public class ImgLoader {
     }
 
     public static void load(final String url, final ImageView iv) {
-        if (url == null || url.isEmpty()) return;
+        if (iv == null || url == null || url.isEmpty()) return;
         iv.setTag(url);
         // 本地图片（file:/path）
         if (url.startsWith("file:")) {

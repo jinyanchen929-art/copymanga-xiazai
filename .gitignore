@@ -45,3 +45,10 @@ android/
 # ===== 项目打包 zip（本地迁移用，不入库）=====
 CopyManga_项目打包_*.zip
 copy_*.zip
+
+# ===== Android 构建产物 =====
+android-mobile/out_*/
+android-mobile/*.apk
+android-mobile/*.apk.idsig
+android-mobile/keystore.jks
+android-mobile/build/

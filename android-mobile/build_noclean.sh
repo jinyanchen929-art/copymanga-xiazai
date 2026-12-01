@@ -22,7 +22,7 @@ echo "==> 2/5 aapt2 link"
   --manifest AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 3 --version-name 1.2 \
+  --version-code 4 --version-name 1.3 \
   -o "$OUT/app-unsigned.apk" "$OUT/res.zip"
 
 echo "==> 3/5 javac"
@@ -44,7 +44,7 @@ cp "$OUT/app-unsigned.apk" "$OUT/app-with-dex.apk"
 
 KS="keystore.jks"
 "$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:copymanga --key-pass pass:copymanga \
-  --out CopyMangaMobile_1.2.apk "$OUT/app-aligned.apk"
+  --out CopyMangaMobile_1.3.apk "$OUT/app-aligned.apk"
 
 echo "==> 完成"
-ls -la CopyMangaMobile_1.2.apk
+ls -la CopyMangaMobile_1.3.apk
