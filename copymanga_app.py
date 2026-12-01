@@ -5042,6 +5042,363 @@ class MangaReader(tk.Toplevel):
 
 
 # ============================================================
+# API 测速（章节获取速度）
+# ============================================================
+class ApiSpeedTestWindow(tk.Toplevel):
+    """API 测速 — 逐个域名实测「章节列表 → 章节内容 → 图片下载」耗时，
+    综合评分给出评级，并支持一键应用最快域名。"""
+
+    HOT_KEYWORD = "斗罗大陆"     # 未指定目标时用热词自动搜索
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("API 测速 — 章节获取速度")
+        self.geometry("920x540")
+        self.minsize(760, 420)
+        self.transient(app.root)
+        self._stop_evt = threading.Event()
+        self._worker = None
+        self._results = []          # [{name, platform, t_list, t_content, t_img, kbps, score, err}]
+        self._row_of = {}           # domain name -> tree iid
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=(12, 10, 12, 4))
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="测试对象：").pack(side=tk.LEFT)
+        self.var_target = tk.StringVar(value=self._guess_target())
+        ent = ttk.Entry(top, textvariable=self.var_target, width=26)
+        ent.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(top, text="漫画名 / 关键词 / path_word，留空=自动搜索热词",
+                  foreground="#888").pack(side=tk.LEFT)
+
+        tip = ttk.Label(
+            self,
+            text="测速内容：① 章节列表  ② 章节内容（图片清单）  ③ 下载章节第 1 张图（实测带宽）。"
+                 "每项各请求一次，包含 TLS 握手，贴近真实首次体验。",
+            foreground="#777", padding=(12, 0, 12, 6))
+        tip.pack(fill=tk.X)
+
+        cols = ("domain", "platform", "chapters", "content", "image", "score", "grade")
+        heads = {"domain": ("API 域名", 240), "platform": ("平台", 60),
+                 "chapters": ("章节列表", 110), "content": ("章节内容", 110),
+                 "image": ("图片×1", 130), "score": ("综合得分", 90), "grade": ("评级", 80)}
+        wrap = ttk.Frame(self, padding=(12, 0, 12, 0))
+        wrap.pack(fill=tk.BOTH, expand=True)
+        self.tree = ttk.Treeview(wrap, columns=cols, show="headings", height=14)
+        for c in cols:
+            txt, w = heads[c]
+            self.tree.heading(c, text=txt)
+            self.tree.column(c, width=w, anchor="center" if c != "domain" else "w")
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        # 评级配色
+        self.tree.tag_configure("fast", foreground="#1b8a2f")
+        self.tree.tag_configure("ok", foreground="#1976d2")
+        self.tree.tag_configure("mid", foreground="#c77700")
+        self.tree.tag_configure("slow", foreground="#c62828")
+        self.tree.tag_configure("fail", foreground="#888888")
+
+        self.var_summary = tk.StringVar(value="尚未开始测速")
+        ttk.Label(self, textvariable=self.var_summary, padding=(12, 6, 12, 0),
+                  foreground="#333").pack(fill=tk.X)
+
+        bar = ttk.Frame(self, padding=(12, 6, 12, 10))
+        bar.pack(fill=tk.X)
+        self.btn_start = ttk.Button(bar, text="⚡ 开始测速", command=self._start)
+        self.btn_start.pack(side=tk.LEFT)
+        self.btn_stop = ttk.Button(bar, text="⏹ 停止", command=self._stop, state="disabled")
+        self.btn_stop.pack(side=tk.LEFT, padx=(6, 0))
+        self.btn_apply = ttk.Button(bar, text="✅ 应用最快域名", command=self._apply_best, state="disabled")
+        self.btn_apply.pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(bar, text="关闭", command=self._on_close).pack(side=tk.RIGHT)
+
+        self._prebuild_rows()   # 打开即列出所有域名
+
+    def _prebuild_rows(self):
+        """按 API_OPTIONS 预建每个域名的占位行"""
+        self._row_of.clear()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        for name, cfg in API_OPTIONS.items():
+            iid = self.tree.insert("", "end", values=(
+                name, cfg.get("platform", "?"), "未测试", "—", "—", "—", "—"))
+            self._row_of[name] = iid
+
+    def _guess_target(self):
+        """尝试从本地库存选中项取漫画名"""
+        try:
+            sel = self.app.tree_local.selection()
+            if sel:
+                vals = self.app.tree_local.item(sel[0], "values")
+                if vals and vals[0]:
+                    return str(vals[0])
+        except Exception:
+            pass
+        return ""
+
+    # ---------- 主流程 ----------
+    def _start(self):
+        if self._worker and self._worker.is_alive():
+            return
+        self._stop_evt.clear()
+        self._results.clear()
+        self._prebuild_rows()   # 重置为占位行
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.btn_apply.config(state="disabled")
+        self.var_summary.set("正在解析测试目标…")
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def _stop(self):
+        self._stop_evt.set()
+        self.var_summary.set("正在停止…")
+
+    def _run(self):
+        try:
+            target = self._resolve_target()
+        except Exception as e:
+            self._ui(lambda: self.var_summary.set(f"解析测试目标失败: {e}"))
+            self._finish()
+            return
+        if not target:
+            self._ui(lambda: self.var_summary.set(
+                "未找到可测试的漫画（换个关键词或填 path_word 再试）"))
+            self._finish()
+            return
+        pw, uuid, ch_name, comic_name = target
+        self._ui(lambda: self.var_summary.set(
+            f"测试目标：《{comic_name}》{ch_name} —— 开始逐个域名测速…"))
+
+        for name, cfg in list(API_OPTIONS.items()):
+            if self._stop_evt.is_set():
+                break
+            iid = self._row_of.get(name)
+            self._ui(lambda i=iid, n=name: self.tree.set(i, "chapters", "测速中…")
+                     if self.tree.exists(i) else None)
+            res = self._test_one(name, cfg, pw, uuid)
+            self._results.append(res)
+            self._ui(lambda r=res: self._render_result(r))
+        self._ui(self._render_summary)
+        self._finish()
+
+    def _finish(self):
+        def _d():
+            self.btn_start.config(state="normal")
+            self.btn_stop.config(state="disabled")
+            best = self._best()
+            self.btn_apply.config(state="normal" if best else "disabled")
+        self._ui(_d)
+
+    def _ui(self, fn):
+        """线程安全 UI 更新"""
+        try:
+            self.after(0, fn)
+        except Exception:
+            pass
+
+    def _resolve_target(self):
+        """解析测试目标：返回 (path_word, chapter_uuid, chapter_name, comic_name)"""
+        q = (self.var_target.get() or "").strip()
+        api = self.app.api
+        path_word = ""
+        comic_name = q
+        if q and re.fullmatch(r"[A-Za-z0-9_\-]+", q) and " " not in q:
+            path_word = q          # 看起来像 path_word，直接用
+        else:
+            kw = q or self.HOT_KEYWORD
+            r = api.search(kw)
+            lst = []
+            if isinstance(r, dict):
+                res = r.get("results") or {}
+                lst = res.get("list") or r.get("list") or []
+            if not lst:
+                return None
+            first = lst[0]
+            path_word = first.get("path_word") or ""
+            comic_name = first.get("name") or kw
+        if not path_word:
+            return None
+        # 取第一组第一章
+        chs = api.chapters(path_word)
+        uuid, ch_name = "", ""
+        if isinstance(chs, dict):
+            lst = chs.get("list") or []
+            groups = chs.get("groups") or {}
+            if not lst and groups:
+                gk = next(iter(groups.keys()))
+                gp = groups[gk].get("path_word", gk) if isinstance(groups[gk], dict) else gk
+                g2 = api.chapters(path_word, gp)
+                lst = (g2 or {}).get("list") or [] if isinstance(g2, dict) else []
+            if lst:
+                ch = lst[-1] if lst else {}
+                uuid = ch.get("uuid") or ""
+                ch_name = ch.get("name") or ""
+        if not uuid:
+            return None
+        return (path_word, uuid, ch_name or "第一章", comic_name)
+
+    def _test_one(self, name, cfg, pw, uuid):
+        """测试单个域名，返回结果 dict"""
+        res = {"name": name, "platform": cfg.get("platform", "?"),
+               "t_list": None, "t_content": None, "t_img": None,
+               "kbps": None, "score": None, "err": "", "n_imgs": 0}
+        try:
+            api = API(self.app.api.token, base_url=cfg["url"],
+                      app_ver=cfg.get("version") or APP_VER)
+            api.enable_fallback = False   # 只测该域名本身，不触发回退
+            # 预热一次（不计入成绩）：完成 TLS 握手 / 连接复用
+            try:
+                api.chapters(pw)
+            except Exception:
+                pass
+            if self._stop_evt.is_set():
+                return res
+            # ① 章节列表
+            t0 = time.time()
+            r1 = api.chapters(pw)
+            res["t_list"] = time.time() - t0
+            if not (isinstance(r1, dict) and (r1.get("list") or r1.get("groups"))):
+                res["err"] = "章节列表为空"
+            if self._stop_evt.is_set():
+                return res
+            # ② 章节内容（图片清单）
+            t0 = time.time()
+            r2 = api.chapter_content(pw, uuid)
+            res["t_content"] = time.time() - t0
+            imgs = []
+            if isinstance(r2, dict):
+                imgs = r2.get("contents") or []
+                if not imgs:
+                    # 个别返回结构: results.chapter.contents
+                    ch = (r2.get("results") or {}).get("chapter") if isinstance(r2.get("results"), dict) else None
+                    if isinstance(ch, dict):
+                        imgs = ch.get("contents") or []
+            res["n_imgs"] = len(imgs)
+            if not imgs:
+                res["err"] = res["err"] or "章节内容为空"
+                return res
+            if self._stop_evt.is_set():
+                return res
+            # ③ 下载第 1 张图（实测带宽）
+            url = (imgs[0] or {}).get("url", "")
+            if url:
+                t0 = time.time()
+                nbytes = 0
+                try:
+                    rr = requests.get(url, timeout=12, stream=True,
+                                      headers={"User-Agent": UA})
+                    for chunk in rr.iter_content(65536):
+                        nbytes += len(chunk)
+                        if time.time() - t0 > 15:
+                            break
+                    rr.close()
+                except Exception:
+                    pass
+                dt = time.time() - t0
+                res["t_img"] = dt
+                if dt > 0:
+                    res["kbps"] = nbytes / 1024.0 / dt
+        except Exception as e:
+            res["err"] = str(e)[:50]
+        # 综合得分（越小越快）：章节内容权重最高
+        if res["t_list"] is not None and res["t_content"] is not None and res["t_img"] is not None:
+            res["score"] = (res["t_list"] * 0.30 +
+                            res["t_content"] * 0.45 +
+                            res["t_img"] * 0.25)
+        elif not res["err"]:
+            res["err"] = "部分请求失败"
+        return res
+
+    @staticmethod
+    def _grade(score):
+        if score is None:
+            return ("—", "fail")
+        if score <= 0.8:
+            return ("极快", "fast")
+        if score <= 1.6:
+            return ("快", "fast")
+        if score <= 3.2:
+            return ("一般", "mid")
+        return ("慢", "slow")
+
+    def _render_result(self, res):
+        iid = self._row_of.get(res["name"])
+        if not iid or not self.tree.exists(iid):
+            return
+        def fmt(t):
+            return f"{t*1000:.0f} ms" if isinstance(t, (int, float)) else "—"
+        img_txt = "—"
+        if res["t_img"] is not None:
+            kbps = res["kbps"] or 0
+            img_txt = f"{res['t_img']:.2f}s ({kbps:.0f}KB/s)"
+        if res["err"] and res["score"] is None:
+            grade, tag = ("失败", "fail")
+            score_txt = "—"
+            chapters_txt = res["err"]
+        else:
+            grade, tag = self._grade(res["score"])
+            score_txt = f"{res['score']:.2f}" if res["score"] is not None else "—"
+            chapters_txt = fmt(res["t_list"])
+        content_txt = fmt(res["t_content"])
+        if res["n_imgs"]:
+            content_txt += f" · {res['n_imgs']}张"
+        self.tree.item(iid, values=(res["name"], res["platform"], chapters_txt,
+                                    content_txt, img_txt, score_txt, grade),
+                       tags=(tag,))
+
+    def _best(self):
+        cand = [r for r in self._results if r.get("score") is not None and not r.get("err")]
+        if not cand:
+            return None
+        return min(cand, key=lambda r: r["score"])
+
+    def _render_summary(self):
+        done = [r for r in self._results if r.get("score") is not None]
+        fail = [r for r in self._results if r.get("score") is None]
+        if not done:
+            self.var_summary.set(f"测速完成：全部 {len(self._results)} 个域名均失败或被风控")
+            return
+        best = self._best()
+        parts = [f"测速完成：{len(done)} 个可用 / {len(fail)} 个失败"]
+        if best:
+            parts.append(f"最快：{best['name']}（综合 {best['score']:.2f}，"
+                         f"章节 {best['t_content']*1000:.0f}ms，"
+                         f"图片 {best['kbps']:.0f}KB/s）")
+        self.var_summary.set("　|　".join(parts))
+
+    def _apply_best(self):
+        best = self._best()
+        if not best:
+            return
+        name = best["name"]
+        if name == self.app.api_name:
+            messagebox.showinfo("提示", f"当前已在使用最快的 {name}", parent=self)
+            return
+        if not messagebox.askyesno("应用域名", f"切换到最快的 API：{name}？", parent=self):
+            return
+        try:
+            self.app.cb_api.set(name)
+            self.app._on_api_change()
+            self.var_summary.set(f"已切换到 {name}")
+        except Exception as e:
+            messagebox.showerror("切换失败", str(e), parent=self)
+
+    def _on_close(self):
+        self._stop_evt.set()
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+# ============================================================
 # Main Application
 # ============================================================
 class App:
@@ -5713,6 +6070,9 @@ class App:
         self.cb_api.bind("<<ComboboxSelected>>", self._on_api_change)
         ttk.Button(sf, text="+ 添加", command=self._add_custom_api, width=6).grid(row=0, column=2, sticky=tk.W, padx=2, pady=4)
         ttk.Button(sf, text="- 删除", command=self._delete_api, width=6).grid(row=0, column=3, sticky=tk.W, padx=2, pady=4)
+        # 【v167】API 测速：实测各域名章节获取速度
+        ttk.Button(sf, text="⚡ 测速", command=self._api_speed_test,
+                   width=7).grid(row=0, column=4, sticky=tk.W, padx=(6, 0), pady=4)
 
         ttk.Label(sf, text="下载目录：").grid(row=1, column=0, sticky=tk.W, pady=4)
         self.lbl_dir = ttk.Label(sf, text=self.download_dir, foreground="#666", wraplength=400)
@@ -6467,6 +6827,13 @@ class App:
     def _refresh_api_combobox(self):
         """刷新 API 下拉框列表"""
         self.cb_api["values"] = list(API_OPTIONS.keys())
+
+    def _api_speed_test(self):
+        """【v167】打开 API 测速窗口：实测各域名章节获取速度"""
+        try:
+            ApiSpeedTestWindow(self)
+        except Exception as e:
+            messagebox.showerror("测速窗口打开失败", str(e))
 
     def _add_custom_api(self):
         """弹出对话框添加自定义 API 地址"""
