@@ -50,23 +50,47 @@ public class ImgLoader {
         }
     }
 
+    /** 屏幕宽度（作为默认采样基准） */
+    private static int screenWidth() {
+        return android.content.res.Resources.getSystem().getDisplayMetrics().widthPixels;
+    }
+
+    /** 按目标宽度做采样解码（避免加载原图造成卡顿/内存暴涨） */
+    private static Bitmap decodeSampled(String path, int reqWidth) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, o);
+            int sample = 1;
+            if (reqWidth > 0 && o.outWidth > reqWidth) {
+                while (o.outWidth / (sample * 2) >= reqWidth) sample *= 2;
+            }
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = sample;
+            o2.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
+            return BitmapFactory.decodeFile(path, o2);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     public static void load(final String url, final ImageView iv) {
         if (iv == null || url == null || url.isEmpty()) return;
+        int w = iv.getWidth();
+        if (w <= 0) w = screenWidth();
+        final int req = w;
+        final String ck = url + "@" + req;
         iv.setTag(url);
         // 本地图片（file:/path）
         if (url.startsWith("file:")) {
-            Bitmap lb = mem.get(url);
+            Bitmap lb = mem.get(ck);
             if (lb != null) { iv.setImageBitmap(lb); return; }
             pool.execute(new Runnable() {
                 public void run() {
-                    Bitmap b = null;
-                    try {
-                        b = BitmapFactory.decodeFile(url.substring(5));
-                    } catch (Exception ignored) {
-                    }
+                    Bitmap b = decodeSampled(url.substring(5), req);
                     final Bitmap fb = b;
                     if (fb == null) return;
-                    mem.put(url, fb);
+                    mem.put(ck, fb);
                     UI.post(new Runnable() {
                         public void run() {
                             if (url.equals(iv.getTag())) iv.setImageBitmap(fb);
@@ -76,7 +100,7 @@ public class ImgLoader {
             });
             return;
         }
-        Bitmap cached = mem.get(url);
+        Bitmap cached = mem.get(ck);
         if (cached != null) {
             iv.setImageBitmap(cached);
             return;
@@ -87,16 +111,16 @@ public class ImgLoader {
                 Bitmap bmp = null;
                 try {
                     if (f.exists() && f.length() > 0) {
-                        bmp = BitmapFactory.decodeFile(f.getAbsolutePath());
+                        bmp = decodeSampled(f.getAbsolutePath(), req);
                     }
                     if (bmp == null) {
-                        bmp = download(url, f);
+                        bmp = download(url, f, req);
                     }
                 } catch (Exception ignored) {
                 }
                 final Bitmap fb = bmp;
                 if (fb == null) return;
-                mem.put(url, fb);
+                mem.put(ck, fb);
                 UI.post(new Runnable() {
                     public void run() {
                         if (url.equals(iv.getTag())) iv.setImageBitmap(fb);
@@ -106,7 +130,7 @@ public class ImgLoader {
         });
     }
 
-    private static Bitmap download(String url, File cacheFile) throws Exception {
+    private static Bitmap download(String url, File cacheFile, int reqWidth) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(12000);
         c.setReadTimeout(20000);
@@ -121,6 +145,6 @@ public class ImgLoader {
         out.close();
         in.close();
         c.disconnect();
-        return BitmapFactory.decodeFile(cacheFile.getAbsolutePath());
+        return decodeSampled(cacheFile.getAbsolutePath(), reqWidth);
     }
 }

@@ -45,7 +45,10 @@ public class Prefs {
                 if (o == null) continue;
                 String n = o.optString("name", "");
                 String u = o.optString("url", "");
-                if (!n.isEmpty() && !u.isEmpty()) list.add(new Api.Host(n, u, false));
+                String pl = o.optString("platform", "1");
+                String ver = o.optString("version", "3.0.6");
+                if (!n.isEmpty() && !u.isEmpty())
+                    list.add(new Api.Host(n, u, false, pl, ver));
             }
         } catch (Exception ignored) {
         }
@@ -53,19 +56,28 @@ public class Prefs {
     }
 
     public static void addCustomHost(Context c, String name, String url) {
+        addCustomHost(c, name, url, "1");
+    }
+
+    /** 添加自定义域名（platform: "1"=Web API，"3"=App API 需签名） */
+    public static void addCustomHost(Context c, String name, String url, String platform) {
         List<Api.Host> list = customHosts(c);
         JSONArray arr = new JSONArray();
         boolean replaced = false;
         for (Api.Host h : list) {
             try {
-                JSONObject o = new JSONObject();
+                    JSONObject o = new JSONObject();
                 if (h.name.equals(name)) {
                     o.put("name", name);
                     o.put("url", url);
+                    o.put("platform", platform);
+                    o.put("version", "3".equals(platform) ? "3.0.6" : "2025.08.15");
                     replaced = true;
                 } else {
                     o.put("name", h.name);
                     o.put("url", h.url);
+                    o.put("platform", h.platform);
+                    o.put("version", h.version);
                 }
                 arr.put(o);
             } catch (Exception ignored) {
@@ -76,6 +88,8 @@ public class Prefs {
                 JSONObject o = new JSONObject();
                 o.put("name", name);
                 o.put("url", url);
+                o.put("platform", platform);
+                o.put("version", "3".equals(platform) ? "3.0.6" : "2025.08.15");
                 arr.put(o);
             } catch (Exception ignored) {
             }
@@ -109,8 +123,19 @@ public class Prefs {
 
     // ---------- API 实例 ----------
     public static Api getApi(Context c) {
-        Api a = new Api(hostName(c), hostUrl(c));
+        String url = hostUrl(c);
+        String platform = "1";
+        String version = "2025.08.15";
+        for (Api.Host h : allHosts(c)) {
+            if (h.name.equals(hostName(c)) && h.url.equals(url)) {
+                platform = h.platform;
+                version = h.version;
+                break;
+            }
+        }
+        Api a = new Api(hostName(c), url, platform, version);
         a.rankHostPref = rankHost(c);
+        a.ctx = c.getApplicationContext();
         return a;
     }
 
@@ -141,6 +166,17 @@ public class Prefs {
     public static boolean chapterFinished(Context c, String comic, String chapter) {
         int total = progressTotal(c, comic, chapter);
         return total > 0 && progressPage(c, comic, chapter) >= total - 1;
+    }
+
+    // ---------- 下载并发数 ----------
+    /** 并发下载任务数（1-8，默认 3） */
+    public static int concurrentDownloads(Context c) {
+        int v = sp(c).getInt("dl_concurrent", 3);
+        return Math.max(1, Math.min(8, v));
+    }
+
+    public static void setConcurrentDownloads(Context c, int v) {
+        sp(c).edit().putInt("dl_concurrent", Math.max(1, Math.min(8, v))).apply();
     }
 
     // ---------- 原始 KV（供 LocalStore 使用） ----------

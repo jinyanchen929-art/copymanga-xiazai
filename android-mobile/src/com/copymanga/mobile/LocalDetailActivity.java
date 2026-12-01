@@ -44,6 +44,10 @@ public class LocalDetailActivity extends Activity {
 
     private ChapterGridAdapter adapter;
     private TextView statusLine, expandFoot, progView;
+    /** 勾选模式：选择要删除的章节 */
+    private boolean selectMode = false;
+    private final java.util.Set<Integer> selected = new java.util.HashSet<>();
+    private Button delBtn, pickBtn;
     private ImageView coverView;
     private ListView list;
 
@@ -181,6 +185,38 @@ public class LocalDetailActivity extends Activity {
         first.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { openChapter(0, false); }
         });
+
+        delBtn = new Button(this);
+        delBtn.setText("🗑 删除");
+        delBtn.setAllCaps(false);
+        delBtn.setTextSize(13.5f);
+        delBtn.setTextColor(Color.parseColor("#C62828"));
+        delBtn.setBackgroundResource(R.drawable.btn_ghost);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f);
+        dlp.leftMargin = Ui.dp(this, 8);
+        btns.addView(delBtn, dlp);
+        delBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleSelectMode(); }
+        });
+
+        pickBtn = new Button(this);
+        pickBtn.setText("☑ 全选");
+        pickBtn.setAllCaps(false);
+        pickBtn.setTextSize(13.5f);
+        pickBtn.setTextColor(Color.parseColor("#C62828"));
+        pickBtn.setBackgroundResource(R.drawable.btn_ghost);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f);
+        plp.leftMargin = Ui.dp(this, 8);
+        btns.addView(pickBtn, plp);
+        pickBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!selectMode) { toggleSelectMode(); return; }
+                if (selected.size() == chapters.size()) selected.clear();
+                else for (int i = 0; i < chapters.size(); i++) selected.add(i);
+                updateSelectUi();
+                adapter.notifyDataSetChanged();
+            }
+        });
         card.addView(btns);
         return card;
     }
@@ -193,6 +229,13 @@ public class LocalDetailActivity extends Activity {
             }
         }
         return 0;
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 章节列数随宽度变化 → 重建适配器视图
+        if (adapter != null) adapter.notifyDataSetChanged();
     }
 
     private void scan() {
@@ -240,6 +283,7 @@ public class LocalDetailActivity extends Activity {
                         int total = 0;
                         for (int n : counts) total += n;
                         statusLine.setText(chapters.size() + " 章 · " + total + " 张");
+                        updateSelectUi();
                         TextView prog = progView;
                         if (prog != null) {
                             String last = Prefs.lastChapter(LocalDetailActivity.this, comicName);
@@ -297,6 +341,100 @@ public class LocalDetailActivity extends Activity {
         return expanded ? chapters.size() : Math.min(chapters.size(), COLLAPSED_COUNT);
     }
 
+    /** 进入/退出勾选删除模式 */
+    private void toggleSelectMode() {
+        selectMode = !selectMode;
+        if (!selectMode) selected.clear();
+        updateSelectUi();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void updateSelectUi() {
+        if (delBtn == null) return;
+        if (selectMode) {
+            delBtn.setText("删除选中 (" + selected.size() + ")");
+            delBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { deleteSelected(); }
+            });
+            pickBtn.setText("全选");
+            statusLine.setText("已选 " + selected.size() + " 章 · 点章节切换选中");
+        } else {
+            delBtn.setText("🗑 删除");
+            delBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { toggleSelectMode(); }
+            });
+            pickBtn.setText("☑ 全选");
+            if (!chapters.isEmpty())
+                statusLine.setText(chapters.size() + " 章 · 点章节开始阅读");
+        }
+    }
+
+    /** 删除勾选的章节 */
+    private void deleteSelected() {
+        if (selected.isEmpty()) {
+            Toast.makeText(this, "请先勾选要删除的章节", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<Integer> idxs = new ArrayList<>(selected);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("删除确认")
+                .setMessage("将删除 " + idxs.size() + " 章的本地文件，不可恢复。")
+                .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        int n = 0;
+                        for (int i : idxs) {
+                            if (i < 0 || i >= chapters.size()) continue;
+                            File dir = new File(new File(Downloader.rootDir(LocalDetailActivity.this),
+                                    Downloader.safe(comicName)), Downloader.safe(chapters.get(i)));
+                            if (deleteRec(dir)) n++;
+                        }
+                        Toast.makeText(LocalDetailActivity.this, "已删除 " + n + " 章",
+                                Toast.LENGTH_SHORT).show();
+                        selected.clear();
+                        selectMode = false;
+                        scan();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 递归删除 */
+    private boolean deleteRec(File f) {
+        if (f == null || !f.exists()) return false;
+        if (f.isDirectory()) {
+            File[] fs = f.listFiles();
+            if (fs != null) for (File c : fs) deleteRec(c);
+        }
+        return f.delete();
+    }
+
+    /** 一键全部删除 */
+    private void deleteAll() {
+        if (chapters.isEmpty()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("全部删除")
+                .setMessage("将删除《" + comicName + "》的全部 " + chapters.size()
+                        + " 章本地文件，不可恢复。")
+                .setPositiveButton("全部删除", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        int n = 0;
+                        for (String ch : chapters) {
+                            File dir = new File(new File(Downloader.rootDir(LocalDetailActivity.this),
+                                    Downloader.safe(comicName)), Downloader.safe(ch));
+                            if (deleteRec(dir)) n++;
+                        }
+                        Toast.makeText(LocalDetailActivity.this, "已删除 " + n + " 章",
+                                Toast.LENGTH_SHORT).show();
+                        selected.clear();
+                        selectMode = false;
+                        scan();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void openChapter(int idx, boolean resume) {
         if (idx < 0 || idx >= chapters.size()) {
             Toast.makeText(this, "没有可读章节", Toast.LENGTH_SHORT).show();
@@ -317,11 +455,19 @@ public class LocalDetailActivity extends Activity {
 
     /** 章节胶囊网格 */
     class ChapterGridAdapter extends BaseAdapter {
-        public int getCount() { return (visibleCount() + 1) / 2; }
-        public Object getItem(int i) { return chapters.get(i * 2); }
+        /** 每行胶囊数：手机 2 列，平板 3-4 列（按宽度自适应） */
+        private int cols() { return Ui.chipColumns(LocalDetailActivity.this); }
+
+        public int getCount() {
+            int c = cols();
+            return (visibleCount() + c - 1) / c;
+        }
+
+        public Object getItem(int i) { return chapters.get(i * cols()); }
         public long getItemId(int i) { return i; }
 
         public View getView(int row, View cv, ViewGroup parent) {
+            final int nCols = cols();
             LinearLayout line;
             TextView[] chips;
             if (cv == null) {
@@ -329,8 +475,8 @@ public class LocalDetailActivity extends Activity {
                 line.setPadding(0, Ui.dp(LocalDetailActivity.this, 3), 0,
                         Ui.dp(LocalDetailActivity.this, 3));
                 line.setBackgroundColor(Ui.BG);
-                chips = new TextView[2];
-                for (int k = 0; k < 2; k++) {
+                chips = new TextView[nCols];
+                for (int k = 0; k < nCols; k++) {
                     TextView t = Ui.text(LocalDetailActivity.this, "", 13, Ui.TEXT, false);
                     t.setGravity(Gravity.CENTER);
                     t.setSingleLine(true);
@@ -349,11 +495,33 @@ public class LocalDetailActivity extends Activity {
             } else {
                 line = (LinearLayout) cv;
                 chips = (TextView[]) line.getTag();
-                if (chips == null) return getView(row, null, parent);
+                if (chips == null || chips.length != nCols) {
+                    // 列数变化（旋转/改宽度）：重建行
+                    line.removeAllViews();
+                    chips = new TextView[nCols];
+                    for (int k = 0; k < nCols; k++) {
+                        TextView t = Ui.text(LocalDetailActivity.this, "", 13, Ui.TEXT, false);
+                        t.setGravity(Gravity.CENTER);
+                        t.setSingleLine(true);
+                        t.setPadding(Ui.dp(LocalDetailActivity.this, 8),
+                                Ui.dp(LocalDetailActivity.this, 12),
+                                Ui.dp(LocalDetailActivity.this, 8),
+                                Ui.dp(LocalDetailActivity.this, 12));
+                        t.setBackground(Ui.round(Color.parseColor("#F2F3F8"), 12,
+                                LocalDetailActivity.this));
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        lp.leftMargin = Ui.dp(LocalDetailActivity.this, 4);
+                        lp.rightMargin = Ui.dp(LocalDetailActivity.this, 4);
+                        line.addView(t, lp);
+                        chips[k] = t;
+                    }
+                    line.setTag(chips);
+                }
             }
 
-            for (int k = 0; k < 2; k++) {
-                final int idx = row * 2 + k;
+            for (int k = 0; k < nCols; k++) {
+                final int idx = row * nCols + k;
                 TextView t = chips[k];
                 if (idx >= visibleCount()) {
                     t.setVisibility(View.INVISIBLE);
@@ -363,7 +531,14 @@ public class LocalDetailActivity extends Activity {
                 t.setVisibility(View.VISIBLE);
                 String name = chapters.get(idx);
                 boolean current = name.equals(Prefs.lastChapter(LocalDetailActivity.this, comicName));
-                t.setText((current ? "▶ " : "") + name);
+                boolean picked = selected.contains(idx);
+                if (picked) {
+                    t.setText("✓ " + name);
+                    t.setTextColor(Color.WHITE);
+                    t.setBackground(Ui.round(Color.parseColor("#C62828"), 12, LocalDetailActivity.this));
+                    t.setTypeface(null, Typeface.BOLD);
+                } else {
+                    t.setText((current ? "▶ " : "") + name);
                 if (current) {
                     t.setTextColor(Ui.PRIMARY);
                     t.setBackground(Ui.roundStroke(Color.parseColor("#FFFFFF"), 12,
@@ -374,8 +549,32 @@ public class LocalDetailActivity extends Activity {
                     t.setBackground(Ui.round(Color.parseColor("#F2F3F8"), 12, LocalDetailActivity.this));
                     t.setTypeface(null, Typeface.NORMAL);
                 }
+                }
+                t.setOnLongClickListener(new View.OnLongClickListener() {
+                    public boolean onLongClick(View v) {
+                        if (!selectMode) {
+                            selected.clear();
+                            selected.add(idx);
+                            selectMode = true;
+                            updateSelectUi();
+                            adapter.notifyDataSetChanged();
+                            Toast.makeText(LocalDetailActivity.this, "已进入选择模式，可勾选后删除",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        return true;
+                    }
+                });
                 t.setOnClickListener(new View.OnClickListener() {
-                    public void onClick(View v) { openChapter(idx, false); }
+                    public void onClick(View v) {
+                        if (selectMode) {
+                            if (selected.contains(idx)) selected.remove(idx);
+                            else selected.add(idx);
+                            updateSelectUi();
+                            adapter.notifyDataSetChanged();
+                        } else {
+                            openChapter(idx, false);
+                        }
+                    }
                 });
             }
             return cv;

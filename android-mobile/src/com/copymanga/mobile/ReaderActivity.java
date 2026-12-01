@@ -65,6 +65,7 @@ public class ReaderActivity extends Activity {
 
     private LinearLayout topBar, bottomBar;
     private TextView titleView, pageView, subTitleView, modeBtn, autoBtn, posView, dirBtn;
+    private TextView progressText;
     private ProgressBar pageBar;
     private boolean barsVisible = true;
     private final Handler autoHide = new Handler(Looper.getMainLooper());
@@ -129,6 +130,11 @@ public class ReaderActivity extends Activity {
             }
 
             public void onUserInteract() { stopAuto(); }
+
+            public void onSwipeNextChapter() {
+                // 末页继续滑动 → 直接进入下一章
+                gotoChapter(index + 1);
+            }
         });
         center.addView(pager, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -200,6 +206,10 @@ public class ReaderActivity extends Activity {
         pageView.setGravity(Gravity.CENTER);
         pageView.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
         pageView.setBackground(panel(0x33FFFFFF, 12));
+        pageView.setClickable(true);
+        pageView.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { askJumpPage(); }
+        });
         LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pvLp.leftMargin = Ui.dp(this, 8);
@@ -262,6 +272,12 @@ public class ReaderActivity extends Activity {
         bottomBar.addView(nav);
 
         // 自动翻页 + 方向
+        // 进度可视化：本章百分比 + 全书章节进度
+        progressText = Ui.text(this, "", 11f, 0xFFB8B8C8, false);
+        progressText.setGravity(Gravity.CENTER);
+        progressText.setPadding(0, Ui.dp(this, 6), 0, 0);
+        bottomBar.addView(progressText);
+
         LinearLayout tools = Ui.horizontal(this);
         tools.setGravity(Gravity.CENTER_VERTICAL);
         tools.setPadding(0, Ui.dp(this, 6), 0, 0);
@@ -564,12 +580,76 @@ public class ReaderActivity extends Activity {
         if (total <= 0) {
             pageView.setText("0 / 0");
             pageBar.setProgress(0);
+            if (progressText != null) progressText.setText("");
             return;
         }
         int p = Math.max(0, Math.min(first, total - 1));
         pageView.setText((p + 1) + "/" + total);
         pageBar.setProgress((int) ((p + 1) * 1000L / total));
         if (posView != null) posView.setText((p + 1) + " / " + total);
+        updateProgressText(p, total);
+    }
+
+    /** 进度可视化：本章百分比 + 全书章节进度 */
+    private void updateProgressText(int page, int total) {
+        if (progressText == null) return;
+        int pct = total > 0 ? (int) ((page + 1) * 100L / total) : 0;
+        int totalCh = (localDir != null) ? localChapters.size() : uuids.size();
+        StringBuilder sb = new StringBuilder();
+        sb.append("本章 ").append(pct).append("%");
+        if (totalCh > 0) {
+            sb.append("  ·  第 ").append(index + 1).append("/").append(totalCh).append(" 章");
+        }
+        progressText.setText(sb.toString());
+    }
+
+    /** 手动输入页码跳转 */
+    private void askJumpPage() {
+        final int total = currentUrls.size();
+        if (total <= 0) {
+            Toast.makeText(this, "还没有加载到页面", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final android.widget.EditText et = new android.widget.EditText(this);
+        et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        et.setHint("输入页码（1-" + total + "）");
+        et.setText(String.valueOf(currentPage() + 1));
+        et.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
+        et.setBackgroundResource(R.drawable.search_bg);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("跳转到页码")
+                .setView(et)
+                .setPositiveButton("跳转", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        String t = et.getText().toString().trim();
+                        int n;
+                        try {
+                            n = Integer.parseInt(t);
+                        } catch (Exception e) {
+                            Toast.makeText(ReaderActivity.this, "请输入数字", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        if (n < 1 || n > total) {
+                            Toast.makeText(ReaderActivity.this, "页码需在 1-" + total + " 之间",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        jumpToPage(n - 1);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 跳到指定页（0 基） */
+    private void jumpToPage(int page) {
+        if (mode == MODE_PAGER) {
+            pager.setCurrent(page, false);
+        } else {
+            scrollList.setSelection(page);
+        }
+        updateIndicator(page, currentUrls.size());
+        saveProgressNow();
     }
 
     private int currentPage() {

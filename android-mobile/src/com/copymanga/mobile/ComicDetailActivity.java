@@ -49,6 +49,10 @@ public class ComicDetailActivity extends Activity {
 
     private ChapterGridAdapter adapter;
     private TextView statusLine, favBtn, expandFoot;
+    /** 勾选模式：选择要下载的章节 */
+    private boolean selectMode = false;
+    private final java.util.Set<Integer> selected = new java.util.HashSet<>();
+    private TextView dlAllBtn, pickBtn;
     private ListView list;
     private boolean expanded = false;
 
@@ -65,6 +69,41 @@ public class ComicDetailActivity extends Activity {
         if (comicName == null) comicName = "";
         buildUi();
         loadChapters();
+    }
+
+    /** 详情与章节并行拉取（漫画信息大多已由列表页带过来，缺失时补拉） */
+    private void loadDetailAsync() {
+        if (pw == null || pw.isEmpty()) return;
+        if (cover != null && !cover.isEmpty() && brief != null && !brief.isEmpty()) return;
+        net.execute(new Runnable() {
+            public void run() {
+                try {
+                    final Api.Comic c = Prefs.getApi(ComicDetailActivity.this).detail(pw);
+                    ui.post(new Runnable() {
+                        public void run() {
+                            if (c == null) return;
+                            if (c.name != null && !c.name.isEmpty()) comicName = c.name;
+                            if (c.author != null && !c.author.isEmpty()) author = c.author;
+                            if (c.status != null && !c.status.isEmpty()) status = c.status;
+                            if (c.brief != null && !c.brief.isEmpty()) brief = c.brief;
+                            rebuildHero();
+                        }
+                    });
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    /** 刷新封面卡片（详情异步回来后调用） */
+    private void rebuildHero() {
+        if (list == null) return;
+        View head = list.getChildAt(0);
+        if (head == null) return;
+        // 头部是 ListView 的 header，简化起见只更新状态行文案
+        if (statusLine != null && chapters.size() > 0) {
+            statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
+        }
     }
 
     // ------------------------------------------------------------ UI
@@ -199,7 +238,7 @@ public class ComicDetailActivity extends Activity {
             card.addView(br);
         }
 
-        // 按钮：继续阅读 / 下载全部
+        // 按钮：继续阅读 / 下载全部（勾选模式：下载选中） / 选择章节
         LinearLayout btns = Ui.horizontal(this);
         btns.setPadding(0, Ui.dp(this, 12), 0, 0);
 
@@ -220,17 +259,33 @@ public class ComicDetailActivity extends Activity {
             }
         });
 
-        Button dlAll = new Button(this);
-        dlAll.setText("下载全部");
-        dlAll.setAllCaps(false);
-        dlAll.setTextSize(13.5f);
-        dlAll.setTextColor(Ui.PRIMARY);
-        dlAll.setBackgroundResource(R.drawable.btn_ghost);
+        dlAllBtn = new Button(this);
+        dlAllBtn.setText("下载全部");
+        dlAllBtn.setAllCaps(false);
+        dlAllBtn.setTextSize(13.5f);
+        dlAllBtn.setTextColor(Ui.PRIMARY);
+        dlAllBtn.setBackgroundResource(R.drawable.btn_ghost);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f);
-        dlp.leftMargin = Ui.dp(this, 10);
-        btns.addView(dlAll, dlp);
-        dlAll.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { confirmDownloadAll(); }
+        dlp.leftMargin = Ui.dp(this, 8);
+        btns.addView(dlAllBtn, dlp);
+        dlAllBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (selectMode) downloadSelected();
+                else confirmDownloadAll();
+            }
+        });
+
+        pickBtn = new Button(this);
+        pickBtn.setText("☑ 选择");
+        pickBtn.setAllCaps(false);
+        pickBtn.setTextSize(13.5f);
+        pickBtn.setTextColor(Ui.PRIMARY);
+        pickBtn.setBackgroundResource(R.drawable.btn_ghost);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1f);
+        plp.leftMargin = Ui.dp(this, 8);
+        btns.addView(pickBtn, plp);
+        pickBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleSelectMode(); }
         });
         card.addView(btns);
         return card;
@@ -267,6 +322,13 @@ public class ComicDetailActivity extends Activity {
     }
 
     // ------------------------------------------------------------ 数据
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 章节列数随宽度变化 → 重建适配器视图
+        if (adapter != null) adapter.notifyDataSetChanged();
+    }
 
     private void loadChapters() {
         net.execute(new Runnable() {
@@ -360,6 +422,72 @@ public class ComicDetailActivity extends Activity {
 
     // ------------------------------------------------------------ 交互
 
+    /** 进入/退出勾选模式 */
+    private void toggleSelectMode() {
+        selectMode = !selectMode;
+        if (!selectMode) selected.clear();
+        updateSelectUi();
+        adapter.notifyDataSetChanged();
+    }
+
+    /** 刷新按钮文案与提示 */
+    private void updateSelectUi() {
+        if (dlAllBtn == null) return;
+        if (selectMode) {
+            dlAllBtn.setText("下载选中 (" + selected.size() + ")");
+            pickBtn.setText("全选");
+            pickBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (selected.size() == chapters.size()) selected.clear();
+                    else for (int i = 0; i < chapters.size(); i++) selected.add(i);
+                    updateSelectUi();
+                    adapter.notifyDataSetChanged();
+                }
+            });
+            statusLine.setText("已选 " + selected.size() + " 章 · 点章节切换选中");
+        } else {
+            dlAllBtn.setText("下载全部");
+            pickBtn.setText("☑ 选择");
+            pickBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { toggleSelectMode(); }
+            });
+            if (!chapters.isEmpty())
+                statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
+        }
+    }
+
+    /** 只下载勾选的章节 */
+    private void downloadSelected() {
+        if (selected.isEmpty()) {
+            Toast.makeText(this, "请先勾选章节", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<Integer> idxs = new ArrayList<>(selected);
+        new AlertDialog.Builder(this)
+                .setTitle("下载确认")
+                .setMessage("已勾选 " + idxs.size() + " 章，加入下载队列？")
+                .setPositiveButton("开始", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        Downloader dler = Downloader.get(ComicDetailActivity.this);
+                        int added = 0;
+                        for (int i : idxs) {
+                            if (i < 0 || i >= chapters.size()) continue;
+                            Api.Chapter c = chapters.get(i);
+                            Downloader.Task t = new Downloader.Task();
+                            t.comicName = comicName;
+                            t.pathWord = pw;
+                            t.chapterUuid = c.uuid;
+                            t.chapterName = c.name;
+                            if (dler.enqueue(t)) added++;
+                        }
+                        Toast.makeText(ComicDetailActivity.this,
+                                "已加入 " + added + " 章，可在「下载」页查看进度", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void showChapterMenu(final int idx) {
         if (idx < 0 || idx >= chapters.size()) return;
         final Api.Chapter c = chapters.get(idx);
@@ -451,19 +579,27 @@ public class ComicDetailActivity extends Activity {
     // ------------------------------------------------------------ 章节网格
 
     class ChapterGridAdapter extends BaseAdapter {
-        public int getCount() { return (visibleCount() + 1) / 2; }
-        public Object getItem(int row) { return chapters.get(row * 2); }
+        /** 每行胶囊数：手机 2 列，平板 3-4 列（按宽度自适应） */
+        private int cols() { return Ui.chipColumns(ComicDetailActivity.this); }
+
+        public int getCount() {
+            int c = cols();
+            return (visibleCount() + c - 1) / c;
+        }
+
+        public Object getItem(int row) { return chapters.get(row * cols()); }
         public long getItemId(int row) { return row; }
 
         public View getView(int row, View cv, ViewGroup parent) {
+            final int nCols = cols();
             LinearLayout line;
             TextView[] chips;
             if (cv == null) {
                 line = Ui.horizontal(ComicDetailActivity.this);
                 line.setPadding(0, Ui.dp(ComicDetailActivity.this, 3), 0, Ui.dp(ComicDetailActivity.this, 3));
                 line.setBackgroundColor(Ui.BG);
-                chips = new TextView[2];
-                for (int k = 0; k < 2; k++) {
+                chips = new TextView[nCols];
+                for (int k = 0; k < nCols; k++) {
                     TextView t = Ui.text(ComicDetailActivity.this, "", 13, Ui.TEXT, false);
                     t.setGravity(Gravity.CENTER);
                     t.setSingleLine(true);
@@ -482,10 +618,33 @@ public class ComicDetailActivity extends Activity {
             } else {
                 line = (LinearLayout) cv;
                 chips = (TextView[]) line.getTag();
+                if (chips == null || chips.length != nCols) {
+                    // 列数变化（旋转/改宽度）：重建行
+                    line.removeAllViews();
+                    chips = new TextView[nCols];
+                    for (int k = 0; k < nCols; k++) {
+                        TextView t = Ui.text(ComicDetailActivity.this, "", 13, Ui.TEXT, false);
+                        t.setGravity(Gravity.CENTER);
+                        t.setSingleLine(true);
+                        t.setPadding(Ui.dp(ComicDetailActivity.this, 8),
+                                Ui.dp(ComicDetailActivity.this, 12),
+                                Ui.dp(ComicDetailActivity.this, 8),
+                                Ui.dp(ComicDetailActivity.this, 12));
+                        t.setBackground(Ui.round(Color.parseColor("#F2F3F8"), 12,
+                                ComicDetailActivity.this));
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        lp.leftMargin = Ui.dp(ComicDetailActivity.this, 4);
+                        lp.rightMargin = Ui.dp(ComicDetailActivity.this, 4);
+                        line.addView(t, lp);
+                        chips[k] = t;
+                    }
+                    line.setTag(chips);
+                }
             }
 
-            for (int k = 0; k < 2; k++) {
-                final int idx = row * 2 + k;
+            for (int k = 0; k < nCols; k++) {
+                final int idx = row * nCols + k;
                 TextView t = chips[k];
                 if (idx >= visibleCount()) {
                     t.setVisibility(View.INVISIBLE);
@@ -496,6 +655,13 @@ public class ComicDetailActivity extends Activity {
                 Api.Chapter c = chapters.get(idx);
                 boolean done = localMap.containsKey(c.uuid);
                 boolean current = c.name.equals(Prefs.lastChapter(ComicDetailActivity.this, comicName));
+                boolean picked = selected.contains(idx);
+                if (picked) {
+                    t.setText("✓ " + c.name);
+                    t.setTextColor(Color.WHITE);
+                    t.setBackground(Ui.round(Ui.PRIMARY, 12, ComicDetailActivity.this));
+                    t.setTypeface(null, Typeface.BOLD);
+                } else {
                 String prefix = done ? "✓ " : (current ? "▶ " : "");
                 t.setText(prefix + c.name);
                 if (done) {
@@ -512,8 +678,18 @@ public class ComicDetailActivity extends Activity {
                     t.setBackground(Ui.round(Color.parseColor("#F2F3F8"), 12, ComicDetailActivity.this));
                     t.setTypeface(null, Typeface.NORMAL);
                 }
+                }
                 t.setOnClickListener(new View.OnClickListener() {
-                    public void onClick(View v) { showChapterMenu(idx); }
+                    public void onClick(View v) {
+                        if (selectMode) {
+                            if (selected.contains(idx)) selected.remove(idx);
+                            else selected.add(idx);
+                            updateSelectUi();
+                            adapter.notifyDataSetChanged();
+                        } else {
+                            showChapterMenu(idx);
+                        }
+                    }
                 });
             }
             return cv;

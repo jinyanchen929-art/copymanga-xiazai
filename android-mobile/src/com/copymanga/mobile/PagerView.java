@@ -26,6 +26,9 @@ public class PagerView extends ViewGroup {
         /** 页码变化 */
         void onPageChanged(int index, int total);
 
+        /** 末页继续滑动 → 下一章 */
+        void onSwipeNextChapter();
+
         /** 点击区域：0=左 1=中 2=右 */
         void onTapArea(int area);
 
@@ -34,6 +37,9 @@ public class PagerView extends ViewGroup {
     }
 
     private final ArrayList<ImageView> pages = new ArrayList<>();
+    private final ArrayList<String> pageUrls = new ArrayList<>();
+    /** 只预加载当前页附近，避免一次性请求上百张图 */
+    private static final int PRELOAD = 2;
     private final Context ctx;
     private int cur = 0;
     private float downX, downY, dx;
@@ -67,6 +73,7 @@ public class PagerView extends ViewGroup {
         cur = Math.max(0, Math.min(index, pages.size() - 1));
         offset = 0;
         layoutPages();
+        updateWindow();
         notifyPage();
     }
 
@@ -74,6 +81,7 @@ public class PagerView extends ViewGroup {
     public void setPages(List<String> urls) {
         for (ImageView v : pages) removeView(v);
         pages.clear();
+        pageUrls.clear();
         cur = 0;
         offset = 0;
         ignoreUntil = android.os.SystemClock.uptimeMillis() + 700;
@@ -83,13 +91,35 @@ public class PagerView extends ViewGroup {
             iv.setAdjustViewBounds(true);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
             iv.setBackgroundColor(0xFF0D0D12);
-            iv.setTag(u);
-            ImgLoader.load(u, iv);
             addView(iv);
             pages.add(iv);
+            pageUrls.add(u);
         }
         requestLayout();
+        updateWindow();
         notifyPage();
+    }
+
+    /** 懒加载：只加载当前页 ±PRELOAD 的图片，其余释放 */
+    private void updateWindow() {
+        int n = pages.size();
+        int from = Math.max(0, cur - PRELOAD);
+        int to = Math.min(n - 1, cur + PRELOAD);
+        for (int i = 0; i < n; i++) {
+            ImageView v = pages.get(i);
+            String url = i < pageUrls.size() ? pageUrls.get(i) : null;
+            boolean need = i >= from && i <= to && url != null && !url.isEmpty();
+            if (need) {
+                if (!url.equals(v.getTag())) {
+                    v.setTag(url);
+                    v.setImageDrawable(null);
+                    ImgLoader.load(url, v);
+                }
+            } else if (v.getTag() != null) {
+                v.setTag(null);
+                v.setImageDrawable(null);
+            }
+        }
     }
 
     private float offset = 0;
@@ -201,6 +231,12 @@ public class PagerView extends ViewGroup {
         if (effective < -threshold) target = cur + 1;
         else if (effective > threshold) target = cur - 1;
         final int t = target;
+        if (target >= pages.size() && Math.abs(effective) > threshold) {
+            // 末页继续滑 → 进入下一章
+            animateOffset(0);
+            if (listener != null) listener.onSwipeNextChapter();
+            return;
+        }
         if (target < 0 || target >= pages.size()) {
             animateOffset(0);   // 越界回弹
             return;
@@ -211,6 +247,7 @@ public class PagerView extends ViewGroup {
                 cur = t;
                 offset = 0;
                 layoutPages();
+                updateWindow();
                 notifyPage();
             }
         });

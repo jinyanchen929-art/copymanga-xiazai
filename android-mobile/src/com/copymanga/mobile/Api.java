@@ -43,42 +43,82 @@ public class Api {
         public int size = 0;
     }
 
-    /** 域名条目（内置 + 用户自定义） */
+    /** 域名条目（内置 + 用户自定义）
+     *  platform: "1" = Web API（无签名，与网页共享用户库）；"3" = App API（HMAC 签名） */
     public static final class Host {
         public final String name;
         public final String url;
         public final boolean builtin;
+        public final String platform;
+        public final String version;
+
         public Host(String name, String url, boolean builtin) {
-            this.name = name; this.url = url; this.builtin = builtin;
+            this(name, url, builtin, "1", "2025.08.15");
         }
+
+        public Host(String name, String url, boolean builtin, String platform, String version) {
+            this.name = name;
+            this.url = url;
+            this.builtin = builtin;
+            this.platform = platform == null ? "1" : platform;
+            this.version = version == null ? "2025.08.15" : version;
+        }
+
+        public boolean isApp() { return "3".equals(platform); }
     }
 
+    /** 内置域名（与桌面端一致：4 个 Web + 4 个 App） */
     public static final Host[] BUILTIN_HOSTS = {
-            new Host("api.copy4000.com", "https://api.copy4000.com/api/v3", true),
-            new Host("api.2025copy.com", "https://api.2025copy.com/api/v3", true),
-            new Host("api.copy3000.com", "https://api.copy3000.com/api/v3", true),
-            new Host("api.copymanga.info", "https://api.copymanga.info/api/v3", true)
+            // ---- Web API (platform=1) ----
+            new Host("api.copy4000.com", "https://api.copy4000.com/api/v3", true, "1", "2025.08.15"),
+            new Host("api.2025copy.com", "https://api.2025copy.com/api/v3", true, "1", "2025.08.15"),
+            new Host("api.copy3000.com", "https://api.copy3000.com/api/v3", true, "1", "2025.08.15"),
+            new Host("api.copymanga.info", "https://api.copymanga.info/api/v3", true, "1", "2025.08.15"),
+            // ---- App API (platform=3，Venera 风格签名) ----
+            new Host("api.copy202601.com", "https://api.copy202601.com/api/v3", true, "3", "3.0.6"),
+            new Host("api.manga2026.xyz", "https://api.manga2026.xyz/api/v3", true, "3", "3.0.6"),
+            new Host("api.copy2000.online", "https://api.copy2000.online/api/v3", true, "3", "3.0.6"),
+            new Host("api.2024manga.com", "https://api.2024manga.com/api/v3", true, "3", "3.0.6")
     };
 
     static final String UA = "COPY/3.0.0";
     static final String VER = "2025.08.15";
+    /** App API 的 HMAC 密钥（与桌面端 / venera 一致，Base64） */
+    static final String HMAC_SECRET_B64 = "M2FmMDg1OTAzMTEwMzJlZmUwNjYwNTUwYTA1NjNhNTM=";
+    /** App API 的固定 umstring */
+    static final String UMSTRING = "b4c89ca4104ea9a97750314d791520ac";
     public static final int PAGE_SIZE = 20;
 
     private final String base;
     public final String hostName;
+    /** "1"=Web API  "3"=App API（需签名） */
+    public final String platform;
+    public final String appVersion;
+    /** App API 登录 Token（为空表示未登录） */
+    public String token = "";
     /** 上次可用的网页镜像下标（优先尝试） */
     public int rankHostPref = 0;
     /** 本次实际命中的镜像下标 */
     public int lastRankHostIdx = -1;
+    /** 设备指纹持久化用（App API 需要） */
+    public android.content.Context ctx;
 
     public Api(String hostName, String baseUrl) {
+        this(hostName, baseUrl, "1", "2025.08.15");
+    }
+
+    public Api(String hostName, String baseUrl, String platform, String version) {
         this.hostName = hostName;
         this.base = baseUrl;
+        this.platform = platform == null ? "1" : platform;
+        this.appVersion = version == null ? "2025.08.15" : version;
     }
 
     public Api(Host h) {
-        this(h.name, h.url);
+        this(h.name, h.url, h.platform, h.version);
     }
+
+    public boolean isAppApi() { return "3".equals(platform); }
 
     /** 全部候选域名（当前域名优先，其余作为回退） */
     private List<Host> fallbackChain() {
@@ -101,36 +141,125 @@ public class Api {
         return new String(bos.toByteArray(), "UTF-8");
     }
 
+    /** App API 的设备指纹（首次生成后持久化到 SharedPreferences） */
+    private static String[] deviceFingerprint(android.content.Context ctx) {
+        if (ctx == null) return new String[]{"1234567V-1234", "Aa1Bb2.123456.123", "abcdefghij123456"};
+        String di = Prefs.raw(ctx, "dev_deviceinfo", "");
+        String dv = Prefs.raw(ctx, "dev_device", "");
+        String po = Prefs.raw(ctx, "dev_pseudoid", "");
+        if (di.isEmpty() || dv.isEmpty() || po.isEmpty()) {
+            java.util.Random r = new java.util.Random();
+            di = (1000000 + r.nextInt(8999999)) + "V-" + (1000 + r.nextInt(8999));
+            StringBuilder d = new StringBuilder();
+            for (int i = 0; i < 4; i++) d.append((char) ('A' + r.nextInt(26)));
+            d.append((char) ('0' + r.nextInt(10))).append('.').append(d.substring(0, 1));
+            dv = d.toString();
+            String chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            StringBuilder pb = new StringBuilder();
+            for (int i = 0; i < 16; i++) pb.append(chars.charAt(r.nextInt(chars.length())));
+            po = pb.toString();
+            Prefs.putRaw(ctx, "dev_deviceinfo", di);
+            Prefs.putRaw(ctx, "dev_device", dv);
+            Prefs.putRaw(ctx, "dev_pseudoid", po);
+        }
+        return new String[]{di, dv, po};
+    }
+
+    /** HMAC-SHA256(密钥, 时间戳) → 大写 hex */
+    public static String hmacSignature(String ts) throws Exception {
+        byte[] key = android.util.Base64.decode(HMAC_SECRET_B64, android.util.Base64.DEFAULT);
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+        byte[] raw = mac.doFinal(ts.getBytes("UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : raw) sb.append(String.format("%02X", b));
+        return sb.toString();
+    }
+
+    /** 构建请求头（Web / App 两种风格） */
+    private void applyHeaders(HttpURLConnection c) throws Exception {
+        c.setRequestProperty("User-Agent", UA);
+        c.setRequestProperty("Accept", "application/json");
+        c.setRequestProperty("Accept-Encoding", "gzip");
+        if (!isAppApi()) {
+            c.setRequestProperty("platform", "1");
+            c.setRequestProperty("version", appVersion);
+            c.setRequestProperty("webp", "1");
+            c.setRequestProperty("region", "1");
+            return;
+        }
+        // ---- App API：Venera 风格签名 ----
+        String[] dev = deviceFingerprint(ctx);
+        long ts = System.currentTimeMillis() / 1000L;
+        String tsStr = String.valueOf(ts);
+        java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("yyyy.MM.dd", java.util.Locale.CHINA);
+        String dt = df.format(new java.util.Date());
+        c.setRequestProperty("source", "copyApp");
+        c.setRequestProperty("deviceinfo", dev[0]);
+        c.setRequestProperty("dt", dt);
+        c.setRequestProperty("platform", "3");
+        c.setRequestProperty("referer", "com.copymanga.app-" + appVersion);
+        c.setRequestProperty("version", appVersion);
+        c.setRequestProperty("device", dev[1]);
+        c.setRequestProperty("pseudoid", dev[2]);
+        c.setRequestProperty("region", "0");
+        c.setRequestProperty("authorization", token.isEmpty() ? "Token" : "Token " + token);
+        c.setRequestProperty("umstring", UMSTRING);
+        c.setRequestProperty("x-auth-timestamp", tsStr);
+        c.setRequestProperty("x-auth-signature", hmacSignature(tsStr));
+    }
+
     private JSONObject requestRaw(String baseUrl, String path) throws Exception {
         URL url = new URL(baseUrl + path);
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
         c.setRequestMethod("GET");
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(15000);
-        c.setRequestProperty("User-Agent", UA);
-        c.setRequestProperty("Accept", "application/json");
-        c.setRequestProperty("Accept-Encoding", "gzip");
-        c.setRequestProperty("platform", "1");
-        c.setRequestProperty("version", VER);
-        c.setRequestProperty("webp", "1");
-        c.setRequestProperty("region", "1");
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(12000);
+        applyHeaders(c);
 
-        int code = c.getResponseCode();
-        if (code == 210) throw new ApiError("风控拦截 (210)");
-        if (code != 200) throw new ApiError("HTTP " + code);
-
-        InputStream in = c.getInputStream();
-        if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
-        String body = readAll(in);
-        c.disconnect();
+        int code;
+        String body;
+        boolean ok = false;
+        try {
+            code = c.getResponseCode();
+            if (code == 210) throw new ApiError("风控拦截(210)");
+            if (code == 403) throw new ApiError("被拒绝(403)");
+            if (code == 404) throw new ApiError("接口不存在(404)");
+            if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
+            InputStream in = c.getInputStream();
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            body = readAll(in);
+            ok = true;
+            rememberGoodHost(baseUrl);
+        } catch (ApiError ae) {
+            throw ae;
+        } catch (java.net.SocketTimeoutException te) {
+            throw new ApiError("请求超时");
+        } catch (java.net.UnknownHostException ue) {
+            throw new ApiError("域名无法解析");
+        } catch (javax.net.ssl.SSLException se) {
+            throw new ApiError("TLS 握手失败");
+        } catch (java.net.ConnectException ce) {
+            throw new ApiError("连接不可达");
+        } catch (java.io.IOException ioe) {
+            throw new ApiError("网络错误: " + ioe.getMessage());
+        } finally {
+            // 成功时不 disconnect：HttpURLConnection 的 keep-alive 连接池才能复用，
+            // 避免每次请求都重新做 TLS 握手（手机端比网页端慢的主要原因之一）。
+            if (!ok && c != null) c.disconnect();
+        }
 
         if (body == null || body.isEmpty()) throw new ApiError("空响应");
-        if (body.trim().startsWith("<")) throw new ApiError("域名不可用（返回HTML）");
-
-        JSONObject data = new JSONObject(body);
+        if (body.trim().startsWith("<")) throw new ApiError("返回HTML(非API)");
+        JSONObject data;
+        try {
+            data = new JSONObject(body);
+        } catch (Exception je) {
+            throw new ApiError("返回非JSON数据");
+        }
         Object codeObj = data.opt("code");
         if (codeObj != null && !"200".equals(String.valueOf(codeObj))) {
-            throw new ApiError("code=" + codeObj);
+            throw new ApiError("接口返回 code=" + codeObj);
         }
         Object results = data.opt("results");
         return results instanceof JSONObject ? (JSONObject) results : data;
@@ -141,10 +270,14 @@ public class Api {
         return requestRaw(base, path);
     }
 
-    /** 依次尝试候选域名 */
+    /** 只测当前域名，不回退（测速时必须，否则测到的是别的域名） */
+    public boolean noFallback = false;
+
+    /** 依次尝试候选域名（串行回退） */
     private JSONObject requestWithFallback(String path) throws Exception {
         Exception last = null;
-        for (Host h : fallbackChain()) {
+        List<Host> chain = noFallback ? fallbackChain().subList(0, 1) : fallbackChain();
+        for (Host h : chain) {
             try {
                 return requestRaw(h.url, path);
             } catch (Exception e) {
@@ -153,6 +286,92 @@ public class Api {
         }
         throw last instanceof ApiError ? (ApiError) last : new ApiError(String.valueOf(
                 last == null ? "请求失败" : last.getMessage()));
+    }
+
+    /** 竞速线程池（多域名并发请求，取最快成功者） */
+    private static final java.util.concurrent.ExecutorService RACE_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(8,
+                    new java.util.concurrent.ThreadFactory() {
+                        public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "api-race");
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    });
+
+    /** 上次成功的域名在 fallbackChain 中的下标（跨请求记忆，静态共享） */
+    private static final java.util.concurrent.atomic.AtomicInteger LAST_GOOD_HOST =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private int lastGoodHost = 0;
+
+    /** 记录成功域名（供下次快速请求使用） */
+    public void rememberGoodHost(String url) {
+        List<Host> chain = fallbackChain();
+        for (int i = 0; i < chain.size(); i++) {
+            if (chain.get(i).url.equals(url)) {
+                LAST_GOOD_HOST.set(i);
+                lastGoodHost = i;
+                return;
+            }
+        }
+    }
+
+    /**
+     * 首屏关键路径的快速请求。
+     *
+     * 策略（刻意保守，避免并发打多个域名触发风控 210）：
+     *  1) 先单发当前域名 —— 大多数情况一次就中，且能复用 keep-alive 连接；
+     *  2) 只有当前域名超时/连接失败时，才并发补一次"上次成功域名"；
+     *  3) 仍失败 → 走串行回退链。
+     *
+     * 与网页端的差别主要在连接复用：网页端用 Session 复用 TLS，
+     * 手机端此前每次 disconnect() 都重新握手，这里改成成功后不关闭连接。
+     */
+    private JSONObject requestFast(String path) throws Exception {
+        if (noFallback) return requestRaw(base, path);
+
+        long t0 = System.currentTimeMillis();
+        try {
+            JSONObject r = requestRaw(base, path);
+            if (r != null) return r;
+        } catch (ApiError ae) {
+            // 明确的业务错误（210 风控 / 403 / 404 / code!=200）不重试：
+            // 换域名同样会被风控，重试只会更慢。
+            throw ae;
+        } catch (Exception e) {
+            // 网络层异常（超时/连接不可达）→ 走下面的补路逻辑
+            android.util.Log.i("CopyManga", "fast req failed on current host: " + e.getMessage());
+        }
+
+        // 补路：上次成功的域名（跨请求记忆）并发试一次
+        List<Host> chain = fallbackChain();
+        if (lastGoodHost > 0 && lastGoodHost < chain.size()) {
+            final Host backup = chain.get(lastGoodHost);
+            final java.util.concurrent.CountDownLatch latch =
+                    new java.util.concurrent.CountDownLatch(1);
+            final List<JSONObject> okList =
+                    java.util.Collections.synchronizedList(new ArrayList<JSONObject>());
+            RACE_POOL.execute(new Runnable() {
+                public void run() {
+                    try {
+                        JSONObject r = requestRaw(backup.url, path);
+                        if (r != null) okList.add(r);
+                    } catch (Exception ignored) {
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+            latch.await(6, java.util.concurrent.TimeUnit.SECONDS);
+            if (!okList.isEmpty()) {
+                android.util.Log.i("CopyManga", "fast req ok via backup host in "
+                        + (System.currentTimeMillis() - t0) + "ms");
+                return okList.get(0);
+            }
+        }
+
+        // 最后兜底：串行回退链
+        return requestWithFallback(path);
     }
 
     // ---------------- 解析 ----------------
@@ -336,13 +555,41 @@ public class Api {
 
     public List<Comic> search(String keyword, int offset) throws Exception {
         String q = URLEncoder.encode(keyword, "UTF-8");
-        JSONObject r = requestWithFallback("/search/comic?q=" + q + "&q_type=&limit="
+        JSONObject r = requestFast("/search/comic?q=" + q + "&q_type=&limit="
                 + PAGE_SIZE + "&offset=" + offset);
         return parseComicList(r.optJSONArray("list"));
     }
 
+    /** 题材标签（name + path_word），用于分类页筛选 */
+    public List<String[]> themeTags() throws Exception {
+        List<String[]> out = new ArrayList<>();
+        JSONObject r = requestWithFallback("/h5/filterIndex/comic/tags?type=1");
+        JSONArray arr = r.optJSONArray("theme");
+        if (arr == null) arr = r.optJSONArray("tags");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String name = o.optString("name", "");
+                if (name.isEmpty()) continue;
+                out.add(new String[]{name, o.optString("path_word", name)});
+            }
+        }
+        return out;
+    }
+
+    /** 分类浏览：ordering / theme / top 与桌面端一致 */
+    public List<Comic> browse(int offset, String ordering, String theme, String top) throws Exception {
+        StringBuilder q = new StringBuilder("/comics?limit=" + PAGE_SIZE + "&offset=" + offset);
+        if (ordering != null && !ordering.isEmpty()) q.append("&ordering=").append(ordering);
+        if (theme != null && !theme.isEmpty()) q.append("&theme=").append(theme);
+        if (top != null && !top.isEmpty()) q.append("&top=").append(top);
+        JSONObject r = requestFast(q.toString());
+        return parseComicList(r.optJSONArray("list"));
+    }
+
     public Comic detail(String pathWord) throws Exception {
-        JSONObject r = requestWithFallback("/comic2/" + pathWord + "?in_mainland=true");
+        JSONObject r = requestFast("/comic2/" + pathWord + "?in_mainland=true");
         JSONObject c = r.optJSONObject("comic");
         if (c == null) throw new ApiError("详情为空");
         return parseComic(c);
@@ -352,19 +599,23 @@ public class Api {
     public List<Chapter> chaptersFast(String pathWord) throws Exception {
         List<Chapter> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        JSONObject r = requestWithFallback("/comic/" + pathWord
+        JSONObject r = requestFast("/comic/" + pathWord
                 + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
         collectChapters(r, out, seen, "");
         return out;
     }
 
-    /** 其余分组（后台补齐；exclude 里的 uuid 不会重复返回） */
+    /** 其余分组（后台补齐；exclude 里的 uuid 不会重复返回）
+     *  各分组并行拉取，避免串行等待。 */
     public List<Chapter> chaptersOtherGroups(String pathWord, Set<String> exclude) throws Exception {
-        List<Chapter> out = new ArrayList<>();
-        JSONObject r = requestWithFallback("/comic/" + pathWord
+        final List<Chapter> out = new ArrayList<>();
+        JSONObject r = requestFast("/comic/" + pathWord
                 + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
         JSONObject groups = r.optJSONObject("groups");
         if (groups == null) return out;
+
+        final List<String> groupPaths = new ArrayList<>();
+        final List<String> groupNames = new ArrayList<>();
         java.util.Iterator<String> it = groups.keys();
         while (it.hasNext()) {
             String gk = it.next();
@@ -372,14 +623,32 @@ public class Api {
             if (gv == null) continue;
             String gp = gv.optString("path_word", gk);
             if ("default".equals(gp)) continue;
-            try {
-                JSONObject r2 = requestWithFallback("/comic/" + pathWord + "/group/" + gp
-                        + "/chapters?limit=500&offset=0&in_mainland=true");
-                collectChapters(r2, out, exclude, gv.optString("name", gk));
-            } catch (Exception ignored) {
-            }
-            android.os.SystemClock.sleep(100);
+            groupPaths.add(gp);
+            groupNames.add(gv.optString("name", gk));
         }
+        if (groupPaths.isEmpty()) return out;
+
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(groupPaths.size());
+        final Object lock = new Object();
+        for (int i = 0; i < groupPaths.size(); i++) {
+            final int gi = i;
+            RACE_POOL.execute(new Runnable() {
+                public void run() {
+                    try {
+                        JSONObject r2 = requestWithFallback("/comic/" + pathWord + "/group/"
+                                + groupPaths.get(gi) + "/chapters?limit=500&offset=0&in_mainland=true");
+                        synchronized (lock) {
+                            collectChapters(r2, out, exclude, groupNames.get(gi));
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+        }
+        latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
         return out;
     }
 
@@ -433,7 +702,7 @@ public class Api {
 
     /** 章节图片 URL（已按真实页序排序） */
     public List<String> chapterImages(String pathWord, String uuid) throws Exception {
-        JSONObject r = requestWithFallback("/comic/" + pathWord + "/chapter2/" + uuid
+        JSONObject r = requestFast("/comic/" + pathWord + "/chapter2/" + uuid
                 + "?in_mainland=true");
         JSONObject ch = r.optJSONObject("chapter");
         if (ch == null) ch = r;
