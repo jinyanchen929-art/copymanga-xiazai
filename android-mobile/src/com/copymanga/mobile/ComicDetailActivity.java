@@ -361,7 +361,22 @@ public class ComicDetailActivity extends Activity {
                 } catch (final Exception e) {
                     final String m = String.valueOf(e.getMessage());
                     ui.post(new Runnable() {
-                        public void run() { statusLine.setText("章节加载失败：" + m); }
+                        public void run() {
+                            // 【v2.4】210 风控/网络失败时给出可点重试入口，
+                            //   而不是只留一行死文字（否则用户只能退出重进）。
+                            String tip = m.contains("210") || m.contains("风控")
+                                    ? "触发风控(210)，点此重试" : "章节加载失败，点此重试";
+                            statusLine.setText(tip);
+                            statusLine.setTextColor(0xFFE8A33D);
+                            statusLine.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) {
+                                    statusLine.setTextColor(0xFF6B7280);
+                                    statusLine.setOnClickListener(null);
+                                    statusLine.setText("重新加载中…");
+                                    loadChapters();
+                                }
+                            });
+                        }
                     });
                     return;
                 }

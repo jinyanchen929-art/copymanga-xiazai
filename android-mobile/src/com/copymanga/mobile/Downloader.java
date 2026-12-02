@@ -214,16 +214,34 @@ public class Downloader {
     }
 
     /**
-     * 【v1.6】节流版进度通知：两次通知间隔至少 120ms。
-     * 原来每读完一个 32KB 数据块就 post 一次到 UI 线程，
-     * 会把主线程刷爆 —— 列表来不及重绘，用户看到的进度条
-     * 就会「卡住不动后突然跳到 100%」。
+     * 【v2.4 关键修复】全局合并节流。
+     *
+     * 旧实现是"按任务"节流（每个 Task 各自 120ms）：
+     *   132 个任务并行推进时 = 132 × 每秒 8 次 ≈ 每秒上千次 UI post，
+     *   每次都全量 notifyDataSetChanged + 遍历队列算汇总 →
+     *   主线程消息队列被刷爆，界面冻结、滑动卡顿（本次反馈的直接原因）。
+     *
+     * 新实现：所有任务共享一个 120ms 节拍。任一任务有进度 → 置 dirty，
+     *   然后只调度**一次** UI 刷新；节拍内的多次变化合并成一次。
+     *   UI 侧最多每 120ms 刷新一次（≈8fps，足够顺滑且不卡）。
      */
+    private static final long PROGRESS_FLUSH_MS = 120;
+    private volatile boolean progressDirty = false;
+    private volatile boolean flushScheduled = false;
+
     private void notifyProgressThrottled(final Task t) {
-        long now = System.currentTimeMillis();
-        if (now - t.lastNotifyAt < 120) return;
-        t.lastNotifyAt = now;
-        notifyProgress(t);
+        progressDirty = true;
+        if (flushScheduled) return;          // 已排定一次 flush，合并进来即可
+        flushScheduled = true;
+        UI.postDelayed(new Runnable() {
+            public void run() {
+                flushScheduled = false;
+                if (!progressDirty) return;
+                progressDirty = false;
+                // 传 null 表示"批量进度更新"，UI 侧一次性刷新
+                for (Listener l : new ArrayList<>(listeners)) l.onProgress(null);
+            }
+        }, PROGRESS_FLUSH_MS);
     }
 
     /**
@@ -265,7 +283,10 @@ public class Downloader {
 
     /** 图片下载线程池（独立于章节池） */
     private synchronized ExecutorService imagePool() {
-        int want = Math.max(4, Math.min(16, Prefs.concurrentDownloads(ctx) * 3));
+        // 【v2.4】图片并发从 concurrentDownloads*3（默认 9）降到 *2（默认 6），
+        //   并把上限从 16 降到 10：同时在途请求更少，降低瞬时突发被风控的概率，
+        //   也给浏览页签的 API 请求让出带宽/连接预算。
+        int want = Math.max(3, Math.min(10, Prefs.concurrentDownloads(ctx) * 2));
         if (imgPool == null || imgPoolSize != want) {
             if (imgPool != null) imgPool.shutdown();
             final AtomicInteger seq = new AtomicInteger(1);

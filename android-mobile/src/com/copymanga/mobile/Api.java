@@ -235,7 +235,20 @@ public class Api {
 
     /** 构建请求头（Web / App 两种风格） */
     private void applyHeaders(HttpURLConnection c) throws Exception {
-        if (!isAppApi()) {
+        applyHeaders(c, platform, appVersion);
+    }
+
+    /**
+     * 【v2.4】按**目标域名实际支持的 platform/version** 构建请求头。
+     *
+     * 关键：回退链里同时存在 platform=1（Web）与 platform=3（App）的域名。
+     * 之前不管切到哪个域名，都用当前实例的 platform 发头 —— 切到 platform=3
+     * 的域名时仍发 Web 头（缺 HMAC 签名），被服务端拒绝 → 表现为"换域名也没用"。
+     * 现在按目标域名匹配对应协议，换域名才真正有效。
+     */
+    private void applyHeaders(HttpURLConnection c, String plat, String ver) throws Exception {
+        boolean appMode = "3".equals(plat);
+        if (!appMode) {
             // 【v2.2】Web API（platform=1）伪装成「电脑浏览器访问网页端」。
             // 之前用 App 的 COPY UA 请求网页接口，指纹自相矛盾（网页接口+客户端 UA），
             // 反而更容易被判定异常并触发 210。这里换成完整 PC 浏览器指纹。
@@ -258,7 +271,7 @@ public class Api {
             }
             // 业务头（接口契约，必须保留）
             c.setRequestProperty("platform", "1");
-            c.setRequestProperty("version", appVersion);
+            c.setRequestProperty("version", ver == null ? appVersion : ver);
             c.setRequestProperty("webp", "1");
             c.setRequestProperty("region", "1");
             return;
@@ -297,9 +310,9 @@ public class Api {
 
     /** 请求一次（带限流与重试）。maxRetry=0 表示不重试。 */
     private JSONObject requestRaw(String baseUrl, String path, int maxRetry) throws Exception {
-        // 熔断冷却中 → 快速失败，避免继续打被封的接口
-        long brk = BREAK_UNTIL.get();
-        if (brk > System.currentTimeMillis()) {
+        // 【v2.4】冷却判断改为**按域名**：只跳过"该域名自己"处于冷却时的请求，
+        //   不再全局拦截 —— 否则一个域名被 210 后，换域名也被拦住，只能干等。
+        if (EndpointPool.isCooling(baseUrl)) {
             throw new ApiError("触发风控，暂停请求中");
         }
         Exception last = null;
@@ -318,14 +331,14 @@ public class Api {
                 return r;
             } catch (ApiError ae) {
                 last = ae;
-                // 业务错误（210/403/404/code!=200）不重试：换域名/重试同样会被拦
+                // 【v2.4】风控(210)只针对**当前域名**，换域名通常即可恢复
+                //   （实测 copy4000 返回 210 时 manga2026.xyz 仍返回 200）。
+                //   旧逻辑：210 直接抛出 + 连续 3 次全局熔断 30 秒 →
+                //   换域名也被全局熔断拦住，用户只能干等。
+                //   新逻辑：只把该域名标记长冷却（EndpointPool），不再全局熔断，
+                //   由上层回退链换下一个域名继续。
                 if (ae.getMessage() != null && ae.getMessage().startsWith("风控")) {
-                    int st = FAIL_STREAK.incrementAndGet();
-                    if (st >= 3) {
-                        // 连续风控 → 熔断 30 秒，防止把封禁打得更死
-                        BREAK_UNTIL.set(System.currentTimeMillis() + 30000L);
-                        FAIL_STREAK.set(0);
-                    }
+                    EndpointPool.markRiskControl(baseUrl);
                     throw ae;
                 }
                 if (attempt >= maxRetry) throw ae;
@@ -346,7 +359,13 @@ public class Api {
         c.setRequestMethod("GET");
         c.setConnectTimeout(8000);
         c.setReadTimeout(12000);
-        applyHeaders(c);
+        // 【v2.4】按目标域名实际支持的 platform/version 构建头（回退跨 platform 时才有效）
+        Host target = null;
+        for (Host h : BUILTIN_HOSTS) {
+            if (h.url.equals(baseUrl)) { target = h; break; }
+        }
+        applyHeaders(c, target != null ? target.platform : platform,
+                target != null ? target.version : appVersion);
 
         int code;
         String body;
@@ -470,7 +489,45 @@ public class Api {
      * 与网页端的差别主要在连接复用：网页端用 Session 复用 TLS，
      * 手机端此前每次 disconnect() 都重新握手，这里改成成功后不关闭连接。
      */
-    private JSONObject requestFast(String path) throws Exception {
+    /**
+     * 【v2.4】在途请求去重。
+     *
+     * 问题：切页签/下拉刷新/下载任务叠加时，同一 path 可能被并发请求多次，
+     *       请求量成倍放大 → 更易触发 210 风控。
+     * 方案：同一 (base|path) 同时只允许一个网络请求在途，其他调用者直接
+     *       复用它的结果（或共享它的失败）。请求结束后立即移除，不缓存过期数据。
+     */
+    private static final java.util.concurrent.ConcurrentHashMap<
+            String, java.util.concurrent.FutureTask<JSONObject>> INFLIGHT =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private JSONObject requestFast(final String path) throws Exception {
+        if (noFallback) return requestRaw(base, path, 2);
+        final String key = base + "|" + path;
+        java.util.concurrent.FutureTask<JSONObject> ft =
+                new java.util.concurrent.FutureTask<>(new java.util.concurrent.Callable<JSONObject>() {
+                    public JSONObject call() throws Exception { return requestFastInner(path); }
+                });
+        java.util.concurrent.FutureTask<JSONObject> prev = INFLIGHT.putIfAbsent(key, ft);
+        if (prev != null) {
+            // 已有同一路径的请求在途 → 等它，避免重复打服务端
+            try {
+                return prev.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // 在途请求失败/超时 → 自己再发一次（不再等待）
+            }
+        } else {
+            try {
+                ft.run();
+                return ft.get();
+            } finally {
+                INFLIGHT.remove(key, ft);
+            }
+        }
+        return requestFastInner(path);
+    }
+
+    private JSONObject requestFastInner(final String path) throws Exception {
         if (noFallback) return requestRaw(base, path, 2);
 
         long t0 = System.currentTimeMillis();
@@ -478,9 +535,12 @@ public class Api {
             JSONObject r = requestRaw(base, path, 2);
             if (r != null) return r;
         } catch (ApiError ae) {
-            // 明确的业务错误（210 风控 / 403 / 404 / code!=200）不重试：
-            // 换域名同样会被风控，重试只会更慢。
-            throw ae;
+            // 【v2.4】210 风控只针对当前域名 → 继续走补路/回退链换域名；
+            //   其余业务错误（403/404/code!=200）才直接抛。
+            String m = ae.getMessage() == null ? "" : ae.getMessage();
+            if (!(m.startsWith("风控") || m.contains("210"))) throw ae;
+            android.util.Log.i("CopyManga",
+                    "host risk-control(210) on " + base + " → try fallback hosts");
         } catch (Exception e) {
             // 网络层异常（超时/连接不可达）→ 走下面的补路逻辑
             android.util.Log.i("CopyManga", "fast req failed on current host: " + e.getMessage());

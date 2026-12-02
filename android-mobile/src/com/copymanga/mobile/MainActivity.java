@@ -466,8 +466,25 @@ public class MainActivity extends Activity implements Downloader.Listener {
             if (discLists[i] != null) discLists[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
         }
         if (discAdapters[idx] != null) discAdapters[idx].showRank = (idx == 2);
-        if (discAdapters[idx] != null && discAdapters[idx].getCount() == 0) loadDisc(idx, true);
+        // 【v2.4】切页签防抖：快速连点多个页签时只加载最后停留的那个，
+        //   避免每次点击都各自发一轮请求（这是"一次发起过多请求"的主要来源之一）。
+        if (discAdapters[idx] != null && discAdapters[idx].getCount() == 0) {
+            if (discLoadDebounce != null) ui.removeCallbacks(discLoadDebounce);
+            final int target = idx;
+            discLoadDebounce = new Runnable() {
+                public void run() {
+                    if (discTab == target && discAdapters[target] != null
+                            && discAdapters[target].getCount() == 0) {
+                        loadDisc(target, true);
+                    }
+                }
+            };
+            ui.postDelayed(discLoadDebounce, 150);
+        }
     }
+
+    /** 【v2.4】页签切换防抖任务 */
+    private Runnable discLoadDebounce;
 
     private void selectChannel(String ch) {
         rankChannel = ch;
@@ -506,8 +523,9 @@ public class MainActivity extends Activity implements Downloader.Listener {
             discOffset[tab] = 0;
             discNoMore[tab] = false;
             discFoot[tab].setText("加载中…");
-            discData[tab].clear();
-            discAdapters[tab].setData(new ArrayList<Api.Comic>(), false);
+            // 【v2.4】reset 时不再立即清空旧数据：
+            //   请求失败时仍保留上一次内容（失败降级，避免白屏），
+            //   请求成功且 off==0 时 setData(replace) 会整体替换。
         } else {
             discFoot[tab].setText("加载更多…");
         }
@@ -535,7 +553,12 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         public void run() {
-                            discFoot[tab].setText("加载失败：" + e.getMessage());
+                            // 【v2.4】失败降级：列表里还有旧数据就只提示、不清空
+                            boolean hasOld = discAdapters[tab] != null
+                                    && discAdapters[tab].getCount() > 0;
+                            discFoot[tab].setText(hasOld
+                                    ? "刷新失败，显示的是上次内容（下拉可重试）"
+                                    : "加载失败：" + e.getMessage());
                             discLoading[tab] = false;
                         }
                     });
@@ -911,9 +934,16 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     @Override
     public void onProgress(Downloader.Task t) {
-        if (dlAdapter != null && curTab == 2) {
+        // 【v2.4 修复】原来判断 curTab==2（分类页），但下载页是 3 —— 导致
+        //   下载页进度根本不刷新（只在切 tab 时刷一次），表现为"进度不更新/卡住"。
+        //   现在改为 curTab==3，并且配合 Downloader 的全局合并节流，
+        //   t==null 表示"批量进度更新"，一次刷新所有可见行 + 汇总。
+        if (dlAdapter == null || curTab != 3) return;
+        if (t == null) {
             dlAdapter.notifyDataSetChanged();
             updateDownloadSummary(Downloader.get(this));
+        } else {
+            dlAdapter.notifyDataSetChanged();
         }
     }
 
@@ -921,7 +951,7 @@ public class MainActivity extends Activity implements Downloader.Listener {
     public void onQueueChanged() {
         ui.post(new Runnable() {
             public void run() {
-                if (curTab == 2) refreshDownloadPage();
+                if (curTab == 3) refreshDownloadPage();
             }
         });
     }
@@ -981,30 +1011,45 @@ public class MainActivity extends Activity implements Downloader.Listener {
             // 【v1.6】用字节级平滑进度，避免"一下子跳满"
             pb.setProgress(t.percent);
 
-            // 【v1.7】重试按钮：仅失败任务可点，其余置灰
+            // 【v2.4】按钮改用 tag 携带 pos，复用同一个 listener，避免
+            //   每次 notifyDataSetChanged 都 new 一堆匿名对象（132 行 × 8fps 很可观）
             TextView retryBtn = (TextView) cv.findViewWithTag("retry");
             boolean failed = Downloader.isFailed(t);
             retryBtn.setVisibility(failed ? View.VISIBLE : View.GONE);
-            retryBtn.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    Downloader.get(MainActivity.this).retryTask(t);
-                    Toast.makeText(MainActivity.this, "已重新加入队列", Toast.LENGTH_SHORT).show();
-                    refreshDownloadPage();
-                }
-            });
-
-            // 【v1.7】删除按钮：移除指定任务
+            retryBtn.setTag(R.id.tag_dl_pos, pos);
+            if (!(retryBtn.getTag(R.id.tag_dl_action) instanceof String)) {
+                retryBtn.setTag(R.id.tag_dl_action, "retry");
+                retryBtn.setOnClickListener(dlRowAction);
+            }
             TextView delBtn = (TextView) cv.findViewWithTag("del");
-            delBtn.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    Downloader.get(MainActivity.this).remove(t);
-                    Toast.makeText(MainActivity.this, "已删除任务", Toast.LENGTH_SHORT).show();
-                    refreshDownloadPage();
-                }
-            });
+            delBtn.setTag(R.id.tag_dl_pos, pos);
+            if (!(delBtn.getTag(R.id.tag_dl_action) instanceof String)) {
+                delBtn.setTag(R.id.tag_dl_action, "del");
+                delBtn.setOnClickListener(dlRowAction);
+            }
             return cv;
         }
     }
+
+    /** 【v2.4】下载行按钮的统一监听（重试/删除），通过 tag 取当前行 pos */
+    private final View.OnClickListener dlRowAction = new View.OnClickListener() {
+        public void onClick(View v) {
+            Object p = v.getTag(R.id.tag_dl_pos);
+            int pos = p instanceof Integer ? (Integer) p : -1;
+            Downloader d = Downloader.get(MainActivity.this);
+            if (pos < 0 || pos >= d.queue.size()) return;
+            Downloader.Task t = d.queue.get(pos);
+            String act = String.valueOf(v.getTag(R.id.tag_dl_action));
+            if ("retry".equals(act)) {
+                d.retryTask(t);
+                Toast.makeText(MainActivity.this, "已重新加入队列", Toast.LENGTH_SHORT).show();
+            } else if ("del".equals(act)) {
+                d.remove(t);
+                Toast.makeText(MainActivity.this, "已删除任务", Toast.LENGTH_SHORT).show();
+            }
+            refreshDownloadPage();
+        }
+    };
 
     // ---------------- 分类浏览（对齐桌面端「分类」页） ----------------
 
