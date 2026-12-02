@@ -39,9 +39,9 @@ ck('详情页区分已下架', 'is210OffShelf()' in CDA)
 ck('已下架文案不给重试暗示', '该作品已下架或已合并' in CDA)
 
 print("\n=== 4. 画质替换对齐 Venera（c{N}x.webp） ===")
-ck('Downloader 用 c1500x.webp', 'c1500x.webp' in DL)
-ck('Downloader 不再用 h1500x 前缀', '"$1c1500x.webp"' in DL and '.h1500x.' not in DL)
-ck('Api.chapterImages 也做替换', AP.count('c1500x.webp') >= 1)
+ck('Downloader 用 c{N}x.webp（保留 c 前缀）', '"$1c" + q + "x.webp"' in DL)
+ck('Downloader 不再用 h1500x 前缀', '.h1500x.' not in DL)
+ck('Api.chapterImages 也做替换', '"$1c" + q + "x.webp"' in AP)
 ck('正则保留 c 前缀', '([./])c\\\\d+x\\\\.[a-zA-Z]+$' in DL or '([./])c\\d+x\\.[a-zA-Z]+$' in DL)
 ck('设置页文案已更新', 'c1500x.webp' in MA)
 

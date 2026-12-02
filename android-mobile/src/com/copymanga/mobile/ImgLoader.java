@@ -200,25 +200,31 @@ public class ImgLoader {
         }
     }
 
-    /** 浏览器 UA —— 图片 CDN 对非浏览器 UA 可能更严格，作为兜底重试用 */
-    private static final String BROWSER_UA =
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
-                    + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
-
     /**
      * 下载图片。
-     * 三种请求头依次尝试（与桌面端"多套头重试"策略一致）：
-     *   1) App UA + Referer（与桌面端图片头一致）
-     *   2) App UA + mangacopy Referer
-     *   3) 浏览器 UA（CDN 严格时兜底）
-     * 之前只用一套头且缺 Accept，CDN 直接返回空/403 → 手机端表现为"图片加载不出来"。
+     * 【v3.0】请求头统一走 CopyApi.imageHeaderSets()（Venera 对齐）：
+     *   1) COPY UA + copy20 Referer  ← 唯一稳定可用组合
+     *   2) COPY UA + mangacopy Referer
+     *   3) 浏览器 UA 兜底
+     * 旧实现内联的三套头与下载器不一致；venera-configs#232 证实拷贝 CDN
+     * 禁用 Safari UA，统一后在线阅读与下载不会再出现"一个能看一个空白"。
      */
     private static Bitmap download(String url, File cacheFile, int reqWidth) throws Exception {
-        String[][] headerSets = {
-                {Api.UA, Api.REFERER, "image/webp,image/*,*/*"},
-                {Api.UA, Api.REFERER_MC, "image/webp,image/*,*/*"},
-                {BROWSER_UA, Api.REFERER, "image/avif,image/webp,image/*,*/*;q=0.8"},
-        };
+        // 【v2.9】先按请求的 URL（可能是高清变体 c1500x.webp）下载；
+        //   失败再回退原始尺寸（c800x.jpg）——不同线路的 CDN 只提供部分尺寸，
+        //   没有这一步就会出现"在线看整章空白"。
+        Bitmap b = downloadWithHeaders(url, cacheFile, reqWidth);
+        if (b != null) return b;
+        String fb = Api.degradeImageUrl(url);
+        if (fb != null) {
+            android.util.Log.i("CopyManga", "img fallback → " + fb);
+            return downloadWithHeaders(fb, cacheFile, reqWidth);
+        }
+        return null;
+    }
+
+    private static Bitmap downloadWithHeaders(String url, File cacheFile, int reqWidth) throws Exception {
+        String[][] headerSets = CopyApi.imageHeaderSets();
         for (String[] hs : headerSets) {
             HttpURLConnection c = null;
             try {

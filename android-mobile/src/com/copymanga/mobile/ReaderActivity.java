@@ -769,13 +769,18 @@ public class ReaderActivity extends Activity {
         return scrollList.getFirstVisiblePosition();
     }
 
+    /** 【v1.8】阅读来源：本地阅读(localDir 非空) → local，否则在线 → online */
+    private String readSource() {
+        return (localDir != null && !localDir.isEmpty()) ? "local" : "online";
+    }
+
     private void saveProgressNow() {
         try {
             if (comicName.isEmpty() || chapterName.isEmpty()) return;
             int total = currentUrls.size();
             if (total <= 0) return;
             int page = Math.min(currentPage(), total - 1);
-            Prefs.saveProgress(this, comicName, chapterName, page, total);
+            Prefs.saveProgress(this, comicName, chapterName, page, total, readSource());
             recordHistory(chapterName, page, total);
         } catch (Exception ignored) {
         }
@@ -783,14 +788,15 @@ public class ReaderActivity extends Activity {
 
     private void recordHistory(String ch, int page, int total) {
         try {
-            LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, ch, page, total);
+            LocalStore.recordHistory(this, comicName, nz(pw), coverUrl, ch, page, total,
+                    readSource());
         } catch (Exception ignored) {
         }
     }
 
     private void restoreProgress(String chapter, int total) {
         if (comicName.isEmpty() || chapter == null || total <= 0) return;
-        int page = Math.min(Prefs.progressPage(this, comicName, chapter), total - 1);
+        int page = Math.min(Prefs.progressPage(this, comicName, chapter, readSource()), total - 1);
         if (page > 0) {
             final int p = page;
             ui.post(new Runnable() {

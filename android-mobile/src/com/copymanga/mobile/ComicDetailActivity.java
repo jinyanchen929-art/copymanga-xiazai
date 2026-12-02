@@ -341,7 +341,41 @@ public class ComicDetailActivity extends Activity {
         cm.brief = brief == null ? "" : brief;
         boolean now = LocalStore.toggleFav(this, cm);
         if (favBtn != null) favBtn.setText(now ? "★" : "☆");
-        Toast.makeText(this, now ? "已加入本地收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
+        // 【v1.8】登录态：异步同步服务端；失败回滚本地，避免"本地有、云端无"。
+        if (Prefs.loggedIn(this)) {
+            final boolean target = now;
+            final Api.Comic fcm = cm;
+            Toast.makeText(this, now ? "已收藏，正在同步…" : "已取消，正在同步…",
+                    Toast.LENGTH_SHORT).show();
+            new SyncApi(getApplicationContext()).collect(cm.pathWord, now,
+                    new SyncApi.Callback<Boolean>() {
+                public void onSuccess(Boolean r) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            Toast.makeText(ComicDetailActivity.this,
+                                    target ? "已同步到账号收藏" : "已从账号收藏移除",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+                public void onFailure(String err) {
+                    // 回滚本地，保持本地与云端一致（按 PRD 4.1：取消失败回滚本地）
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            boolean cur = LocalStore.isFav(ComicDetailActivity.this, fcm.pathWord);
+                            if (cur != target) {
+                                LocalStore.toggleFav(ComicDetailActivity.this, fcm);
+                                if (favBtn != null) favBtn.setText(target ? "☆" : "★");
+                            }
+                            Toast.makeText(ComicDetailActivity.this,
+                                    "同步失败，已保留/回滚本地：" + err, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            });
+        } else {
+            Toast.makeText(this, now ? "已加入本地收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
+        }
     }
 
     // ------------------------------------------------------------ 数据

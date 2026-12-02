@@ -36,7 +36,10 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -109,6 +112,10 @@ public class MainActivity extends Activity implements Downloader.Listener {
     private TextView favEmpty, histEmpty;
     private final List<Api.Comic> favItems = new ArrayList<>();
     private final List<LocalStore.Hist> histItems = new ArrayList<>();
+    // 【v2.0】更新检测：状态条 + 勾选更新集合
+    private TextView updateStatus;
+    private final java.util.Set<String> updateSelected = new java.util.HashSet<String>();
+    private volatile boolean updateChecking = false;
 
     static class LocalItem {
         String comic;
@@ -122,6 +129,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        // 【v2.9】修正 v2.8 引入的默认线路问题（"拷贝漫画·海外/国内"数据残缺 → 图片全白）
+        Prefs.migrateOnce(this);
         ImgLoader.init(getApplicationContext());
         Downloader.get(this).addListener(this);
         // 【v1.7】把设置里的开关同步到全局伪装 / 地址变换状态
@@ -132,8 +141,41 @@ public class MainActivity extends Activity implements Downloader.Listener {
         new Thread(new Runnable() {
             public void run() { Api.refreshRecommendedHosts(); }
         }, "host-dispatch").start();
+        // 【v2.8】静默检查源配置更新（index.json → copy_manga.js）
+        new Thread(new Runnable() {
+            public void run() {
+                SourceUpdater.Result r =
+                        SourceUpdater.checkAndUpdate(getApplicationContext(), false);
+                if (r.updated) {
+                    android.util.Log.i("CopyManga", "source auto-updated to v" + r.remoteVersion);
+                }
+            }
+        }, "src-check").start();
         buildRoot();
         switchTab(0);
+        // 【v1.8】通知权限（Android 13+）——下载完成通知需要；拒绝也不影响下载
+        requestNotificationPermissionIfNeeded();
+        // 【v1.9】冷启动恢复未完成下载队列（只恢复记录，不自动启动前台服务——
+        //   Android 12+ 禁止后台启动前台服务；由用户在下载页点"继续"触发续传）
+        Downloader.restoreQueue(this);
+        // 【v1.8】已登录：启动时后台拉取服务端收藏，合并进书架
+        if (Prefs.loggedIn(this)) {
+            new SyncApi(getApplicationContext()).fetchCollectComics(null);
+        }
+    }
+
+    /** 【v1.8】Android 13+ 动态申请 POST_NOTIFICATIONS；拒绝则仅无通知，下载照常 */
+    private void requestNotificationPermissionIfNeeded() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(
+                            new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -856,18 +898,91 @@ public class MainActivity extends Activity implements Downloader.Listener {
         head.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
         head.addView(Ui.text(this, "下载队列", 17, Ui.TEXT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView clear = Ui.text(this, "清空已完成", 12.5f, Ui.PRIMARY, true);
-        clear.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        // 【v2.0】开始全部下载：一次性启动所有排队/暂停任务
+        TextView startAll = Ui.text(this, "▶ 开始全部", 12.5f, Color.WHITE, true);
+        startAll.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        startAll.setBackground(Ui.round(Ui.PRIMARY, 16, this));
+        LinearLayout.LayoutParams saLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        saLp.rightMargin = Ui.dp(this, 6);
+        startAll.setLayoutParams(saLp);
+        startAll.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Downloader d = Downloader.get(MainActivity.this);
+                if (d.queue.isEmpty()) {
+                    Toast.makeText(MainActivity.this, "队列为空，请先添加下载任务",
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                d.resumeAll();   // 清暂停 + 拉起前台服务 + pump
+                Toast.makeText(MainActivity.this, "已开始全部下载（后台保活已启动）",
+                        Toast.LENGTH_SHORT).show();
+                refreshDownloadPage();
+            }
+        });
+        head.addView(startAll);
+        // 【v1.9】批量暂停/继续（冷启动恢复的任务可一键续传并拉起前台服务保活）
+        final TextView pauseAll = Ui.text(this, "全部暂停", 12.5f, Ui.PRIMARY, true);
+        pauseAll.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        pauseAll.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        pauseAll.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Downloader d = Downloader.get(MainActivity.this);
+                boolean anyActive = false;
+                for (Downloader.Task t : d.queue) {
+                    if (!t.paused && !"已完成".equals(t.state) && !"无内容".equals(t.state)
+                            && !"出错".equals(t.state) && !"重试耗尽".equals(t.state)) {
+                        anyActive = true;
+                        break;
+                    }
+                }
+                if (anyActive) {
+                    d.pauseAll();
+                    Toast.makeText(MainActivity.this, "已暂停全部任务", Toast.LENGTH_SHORT).show();
+                } else {
+                    d.resumeAll();
+                    Toast.makeText(MainActivity.this, "已恢复全部任务（后台保活已启动）",
+                            Toast.LENGTH_SHORT).show();
+                }
+                refreshDownloadPage();
+            }
+        });
+        head.addView(pauseAll);
+        TextView clear = Ui.text(this, "清空", 12.5f, Ui.PRIMARY, true);
+        clear.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         clear.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
         clear.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                Downloader d = Downloader.get(MainActivity.this);
-                List<Downloader.Task> rm = new ArrayList<>();
-                for (Downloader.Task t : d.queue) {
-                    if ("已完成".equals(t.state)) rm.add(t);
+                final Downloader d = Downloader.get(MainActivity.this);
+                if (d.queue.isEmpty()) {
+                    Toast.makeText(MainActivity.this, "队列已经是空的", Toast.LENGTH_SHORT).show();
+                    return;
                 }
-                d.queue.removeAll(rm);
-                refreshDownloadPage();
+                // 【v2.3】清空选项：仅已完成 / 全部队列（二次确认）
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("清空下载队列")
+                        .setItems(new String[]{"仅清除已完成任务", "清空全部队列（含下载中）"},
+                                new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface dg, int w) {
+                                if (w == 0) {
+                                    List<Downloader.Task> rm = new ArrayList<>();
+                                    for (Downloader.Task t : d.queue) {
+                                        if ("已完成".equals(t.state)) rm.add(t);
+                                    }
+                                    d.queue.removeAll(rm);
+                                    Toast.makeText(MainActivity.this,
+                                            "已清除 " + rm.size() + " 个已完成任务",
+                                            Toast.LENGTH_SHORT).show();
+                                } else {
+                                    int n = d.clearQueue();   // 含中止运行中任务 + 清持久化
+                                    Toast.makeText(MainActivity.this,
+                                            "已清空全部队列（" + n + " 个任务）\n已下载的文件未删除",
+                                            Toast.LENGTH_LONG).show();
+                                }
+                                refreshDownloadPage();
+                            }
+                        })
+                        .setNegativeButton("取消", null).show();
             }
         });
         head.addView(clear);
@@ -927,9 +1042,22 @@ public class MainActivity extends Activity implements Downloader.Listener {
         }
         int overall = counted == 0 ? 0 : (int) (sumPercent / counted);
         if (dlSummary != null) {
-            dlSummary.setText(d.queue.isEmpty() ? "暂无任务"
-                    : String.format("共 %d 任务 · 进行中 %d · 已完成 %d · 总体 %d%%",
-                    d.queue.size(), running, done, overall));
+            if (d.queue.isEmpty()) {
+                dlSummary.setText("暂无任务");
+            } else {
+                // 【v2.0】显示当前正在下载的章节名，让用户知道任务在做什么
+                String active = "";
+                for (Downloader.Task t : d.queue) {
+                    if (!t.paused && ("下载中".equals(t.state)
+                            || t.state.startsWith("下载中") || "获取中".equals(t.state))) {
+                        active = "\n正在下载：" + t.comicName + " · " + t.chapterName;
+                        break;
+                    }
+                }
+                dlSummary.setText(String.format(
+                        "共 %d 章 · 进行中 %d · 已完成 %d · 失败 %d · 总体 %d%%%s",
+                        d.queue.size(), running, done, failed, overall, active));
+            }
         }
         if (dlEmpty != null) {
             dlEmpty.setText(d.queue.isEmpty()
@@ -980,7 +1108,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 st.setTag("s");
                 line1.addView(name, new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                // 【v1.7】操作按钮：重试 / 删除
+                // 【v1.9】操作按钮：暂停/恢复 / 重试 / 删除
+                TextView pauseBtn = Ui.text(MainActivity.this, "⏸ 暂停", 12, Ui.PRIMARY, true);
+                pauseBtn.setTag("pause");
+                pauseBtn.setPadding(Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3),
+                        Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3));
                 TextView retryBtn = Ui.text(MainActivity.this, "⟳ 重试", 12, Ui.PRIMARY, true);
                 retryBtn.setTag("retry");
                 retryBtn.setPadding(Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3),
@@ -989,6 +1121,7 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 delBtn.setTag("del");
                 delBtn.setPadding(Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3),
                         Ui.dp(MainActivity.this, 8), Ui.dp(MainActivity.this, 3));
+                line1.addView(pauseBtn);
                 line1.addView(retryBtn);
                 line1.addView(delBtn);
                 line1.addView(st);
@@ -1018,6 +1151,17 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
             // 【v2.4】按钮改用 tag 携带 pos，复用同一个 listener，避免
             //   每次 notifyDataSetChanged 都 new 一堆匿名对象（132 行 × 8fps 很可观）
+            // 【v1.9】暂停按钮：运行中/等待中显示"暂停"，已暂停显示"恢复"；终态隐藏
+            TextView pauseBtn = (TextView) cv.findViewWithTag("pause");
+            boolean terminal = "已完成".equals(t.state) || "无内容".equals(t.state)
+                    || "出错".equals(t.state) || "重试耗尽".equals(t.state);
+            pauseBtn.setVisibility(terminal ? View.GONE : View.VISIBLE);
+            pauseBtn.setText(t.paused ? "▶ 恢复" : "⏸ 暂停");
+            pauseBtn.setTag(R.id.tag_dl_pos, pos);
+            if (!(pauseBtn.getTag(R.id.tag_dl_action) instanceof String)) {
+                pauseBtn.setTag(R.id.tag_dl_action, "pause");
+                pauseBtn.setOnClickListener(dlRowAction);
+            }
             TextView retryBtn = (TextView) cv.findViewWithTag("retry");
             boolean failed = Downloader.isFailed(t);
             retryBtn.setVisibility(failed ? View.VISIBLE : View.GONE);
@@ -1048,6 +1192,16 @@ public class MainActivity extends Activity implements Downloader.Listener {
             if ("retry".equals(act)) {
                 d.retryTask(t);
                 Toast.makeText(MainActivity.this, "已重新加入队列", Toast.LENGTH_SHORT).show();
+            } else if ("pause".equals(act)) {
+                // 【v1.9】暂停/恢复切换：运行中的任务在当前图片下载完后停下，已下载部分保留
+                if (t.paused) {
+                    d.resumeTask(t);
+                    Toast.makeText(MainActivity.this, "已恢复下载", Toast.LENGTH_SHORT).show();
+                } else {
+                    d.pauseTask(t);
+                    Toast.makeText(MainActivity.this, "已暂停（已下载部分保留，可续传）",
+                            Toast.LENGTH_SHORT).show();
+                }
             } else if ("del".equals(act)) {
                 d.remove(t);
                 Toast.makeText(MainActivity.this, "已删除任务", Toast.LENGTH_SHORT).show();
@@ -1391,14 +1545,38 @@ public class MainActivity extends Activity implements Downloader.Listener {
         head.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 6));
         head.addView(Ui.text(this, "书架", 17, Ui.TEXT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView refresh = Ui.text(this, "⟳ 刷新", 12.5f, Ui.PRIMARY, true);
-        refresh.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        refresh.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        // 【v2.0】更新检测 + 一键全部更新
+        TextView checkUpdate = Ui.text(this, "检测更新", 12.5f, Ui.PRIMARY, true);
+        checkUpdate.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        checkUpdate.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
+        checkUpdate.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { startUpdateCheck(); }
+        });
+        head.addView(checkUpdate);
+        TextView updateAll = Ui.text(this, "全部更新", 12.5f, Color.WHITE, true);
+        updateAll.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        updateAll.setBackground(Ui.round(Ui.PRIMARY, 16, this));
+        LinearLayout.LayoutParams uaLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        uaLp.leftMargin = Ui.dp(this, 6);
+        updateAll.setLayoutParams(uaLp);
+        updateAll.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { updateAllComics(); }
+        });
+        head.addView(updateAll);
+        TextView refresh = Ui.text(this, "⟳", 15, Ui.TEXT2, true);
+        refresh.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
         refresh.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { refreshLibTab(); }
         });
         head.addView(refresh);
         page.addView(head);
+
+        // 【v2.0】更新进度/状态提示条
+        updateStatus = Ui.text(this, "", 11.5f, Ui.TEXT2, false);
+        updateStatus.setBackgroundColor(Ui.CARD);
+        updateStatus.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        page.addView(updateStatus);
 
         // 分段：已下载 / 收藏 / 阅读记录
         LinearLayout seg = Ui.horizontal(this);
@@ -1523,6 +1701,22 @@ public class MainActivity extends Activity implements Downloader.Listener {
                     card.setOnClickListener(new View.OnClickListener() {
                         public void onClick(View v) { openLocalDetailPage(it); }
                     });
+                    // 【v2.0】长按卡片 → 选择性更新单本漫画
+                    card.setOnLongClickListener(new View.OnLongClickListener() {
+                        public boolean onLongClick(View v) {
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle(it.comic)
+                                    .setItems(new String[]{"更新此漫画", "打开详情"},
+                                            new DialogInterface.OnClickListener() {
+                                        public void onClick(DialogInterface d, int w) {
+                                            if (w == 0) updateOneComic(it);
+                                            else openLocalDetailPage(it);
+                                        }
+                                    })
+                                    .setNegativeButton("取消", null).show();
+                            return true;
+                        }
+                    });
                     card.setVisibility(View.VISIBLE);
                 } else {
                     card.setOnClickListener(null);
@@ -1566,13 +1760,18 @@ public class MainActivity extends Activity implements Downloader.Listener {
             TextView sub = (TextView) card.findViewWithTag("s");
             if (cover == null || name == null || sub == null) return;
             name.setText(it.comic);
+            // 【v2.0】更新角标：缓存检测到未下载章节时显示醒目提示
+            UpdateChecker.Result ur = UpdateChecker.loadResult(MainActivity.this, it.comic);
+            String upd = (ur != null && ur.hasUpdate()) ? "🆕 " + ur.pending + " 章更新" : null;
             if (it.lastChapter != null && !it.lastChapter.isEmpty()) {
                 sub.setText(String.format("继续：%s %d/%d", it.lastChapter,
-                        it.lastPage + 1, Math.max(it.lastTotal, it.lastPage + 1)));
-                sub.setTextColor(Ui.PRIMARY);
+                        it.lastPage + 1, Math.max(it.lastTotal, it.lastPage + 1))
+                        + (upd != null ? "  · " + upd : ""));
+                sub.setTextColor(upd != null ? Color.parseColor("#E65100") : Ui.PRIMARY);
             } else {
-                sub.setText(it.chapters.size() + " 章 · " + it.imageCount + " 张");
-                sub.setTextColor(Ui.TEXT2);
+                sub.setText(it.chapters.size() + " 章 · " + it.imageCount + " 张"
+                        + (upd != null ? "  · " + upd : ""));
+                sub.setTextColor(upd != null ? Color.parseColor("#E65100") : Ui.TEXT2);
             }
             cover.setImageDrawable(null);
             if (it.coverFile != null) ImgLoader.load("file:" + it.coverFile, cover);
@@ -1583,10 +1782,23 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     private void loadFavs() {
         favItems.clear();
-        favItems.addAll(LocalStore.favs(this));
+        boolean logged = Prefs.loggedIn(this);
+        List<Api.Comic> local = LocalStore.favs(this);
+        if (logged) {
+            // 【v1.8】登录态：在线 ∪ 本地，按 pathWord 去重，带来源角标
+            String acct = Prefs.userName(this);
+            List<OnlineFavStore.OnlineFav> online = OnlineFavStore.load(this, acct);
+            List<OnlineFavStore.FavItem> merged =
+                    OnlineFavStore.merge(this, local, online, true);
+            favItems.addAll(merged);
+        } else {
+            // 未登录：纯本地，行为与旧版一致（零网络）
+            favItems.addAll(local);
+        }
         favAdapter.notifyDataSetChanged();
         favEmpty.setText(favItems.isEmpty()
-                ? "还没有收藏\n在漫画详情页点右上角 ☆ 收藏" : "");
+                ? (logged ? "还没有收藏\n可在详情页收藏，登录账号的收藏会自动同步"
+                          : "还没有收藏\n在漫画详情页点右上角 ☆ 收藏") : "");
     }
 
     class FavAdapter extends BaseAdapter {
@@ -1616,7 +1828,26 @@ public class MainActivity extends Activity implements Downloader.Listener {
                                     .setTitle(cm.name)
                                     .setItems(new String[]{"取消收藏"}, new DialogInterface.OnClickListener() {
                                         public void onClick(DialogInterface d, int w) {
+                                            // 先删本地（即时反馈），登录态再异步同步服务端
                                             LocalStore.removeFav(MainActivity.this, cm.pathWord);
+                                            if (Prefs.loggedIn(MainActivity.this)) {
+                                                String acct = Prefs.userName(MainActivity.this);
+                                                OnlineFavStore.removeOnline(MainActivity.this, acct, cm.pathWord);
+                                                new SyncApi(getApplicationContext()).collect(
+                                                        cm.pathWord, false,
+                                                        new SyncApi.Callback<Boolean>() {
+                                                    public void onSuccess(Boolean r) { }
+                                                    public void onFailure(String e) {
+                                                        runOnUiThread(new Runnable() {
+                                                            public void run() {
+                                                                Toast.makeText(MainActivity.this,
+                                                                        "服务端同步失败，本地已取消",
+                                                                        Toast.LENGTH_SHORT).show();
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            }
                                             loadFavs();
                                         }
                                     })
@@ -1663,7 +1894,19 @@ public class MainActivity extends Activity implements Downloader.Listener {
             TextView sub = (TextView) card.findViewWithTag("s");
             if (cover == null || name == null || sub == null) return;
             name.setText(cm.name);
-            sub.setText(cm.author == null || cm.author.isEmpty() ? "佚名" : cm.author);
+            String author = cm.author == null || cm.author.isEmpty() ? "佚名" : cm.author;
+            // 【v1.8】登录态收藏项显示来源角标：已同步 / 云端 / 仅本地
+            if (cm instanceof OnlineFavStore.FavItem) {
+                String badge = OnlineFavStore.badge(((OnlineFavStore.FavItem) cm).source);
+                if (badge != null && !badge.isEmpty()) {
+                    sub.setText(author + "  · " + badge);
+                    sub.setTextColor(Ui.PRIMARY);
+                    cover.setImageDrawable(null);
+                    ImgLoader.load(cm.cover, cover);
+                    return;
+                }
+            }
+            sub.setText(author);
             sub.setTextColor(Ui.TEXT2);
             cover.setImageDrawable(null);
             ImgLoader.load(cm.cover, cover);
@@ -1674,10 +1917,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     private void loadHistory() {
         histItems.clear();
-        // 每本漫画只显示最新一条（历史里可能残留旧版按章节记录的重复项）
+        // 【v1.8】按 (漫画 + 来源) 去重：同一本书在线/本地各保留一条，互不覆盖
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (LocalStore.Hist h : LocalStore.history(this)) {
-            if (seen.add(h.comic)) histItems.add(h);
+            String key = h.comic + "|" + (h.source == null ? "local" : h.source);
+            if (seen.add(key)) histItems.add(h);
         }
         histAdapter.notifyDataSetChanged();
         histEmpty.setText(histItems.isEmpty()
@@ -1737,14 +1981,18 @@ public class MainActivity extends Activity implements Downloader.Listener {
             final LocalStore.Hist h = histItems.get(pos);
             ImgLoader.load(h.cover, (ImageView) cv.findViewWithTag("c"));
             ((TextView) cv.findViewWithTag("n")).setText(h.comic);
-            ((TextView) cv.findViewWithTag("h")).setText(h.chapter);
+            // 【v1.8】来源角标：在线 / 本地
+            String srcTag = "local".equals(h.source) ? "  · 本地" : "  · 在线";
+            ((TextView) cv.findViewWithTag("h")).setText(h.chapter + srcTag);
             TextView prog = cv.findViewWithTag("p");
             prog.setText(h.total > 0 ? String.format("%d/%d 页", h.page + 1, h.total) : "—");
             ((TextView) cv.findViewWithTag("t")).setText(h.time);
             cv.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
-                    if (h.pathWord == null || h.pathWord.isEmpty()) {
-                        // 本地阅读记录：直接回到那一章的本地阅读
+                    // 【v1.8】按来源决定续读方式：本地→打开本地目录；在线→进详情页续读
+                    boolean isLocal = "local".equals(h.source)
+                            || (h.pathWord == null || h.pathWord.isEmpty());
+                    if (isLocal) {
                         File dir = new File(new File(Downloader.rootDir(MainActivity.this),
                                 Downloader.safe(h.comic)), Downloader.safe(h.chapter));
                         if (!dir.isDirectory()) {
@@ -1773,7 +2021,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
                             .setTitle(h.comic + " · " + h.chapter)
                             .setItems(new String[]{"删除这条记录"}, new DialogInterface.OnClickListener() {
                                 public void onClick(DialogInterface d, int w) {
-                                    LocalStore.removeHistory(MainActivity.this, h.comic, h.chapter);
+                                    LocalStore.removeHistory(MainActivity.this, h.comic,
+                                            h.chapter, h.source);
                                     loadHistory();
                                 }
                             })
@@ -1783,6 +2032,169 @@ public class MainActivity extends Activity implements Downloader.Listener {
             });
             return cv;
         }
+    }
+
+    /**
+     * 【v2.0】检测书架漫画的章节更新（后台线程）。
+     * 对每本有 pathWord 的漫画拉取服务端章节，与本地已下载章节对比，
+     * 结果缓存到 Prefs 并在书架显示角标/状态条。
+     */
+    private void startUpdateCheck() {
+        if (updateChecking) {
+            Toast.makeText(this, "正在检测中，请稍候", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        updateChecking = true;
+        if (updateStatus != null) updateStatus.setText("正在检测章节更新…");
+        final List<LocalItem> snapshot = new ArrayList<>(libItems);
+        net.execute(new Runnable() {
+            public void run() {
+                final Map<String, String> map = UpdateChecker.buildNamePathMap(MainActivity.this);
+                List<UpdateChecker.Result> results = new ArrayList<UpdateChecker.Result>();
+                for (LocalItem it : snapshot) {
+                    String pw = map.get(it.comic);
+                    UpdateChecker.Result r = UpdateChecker.checkOne(
+                            MainActivity.this, it.comic, pw,
+                            new java.util.HashSet<String>(it.chapters));
+                    results.add(r);
+                }
+                UpdateChecker.saveResults(MainActivity.this, results);
+                final int updated = countUpdated(results);
+                ui.post(new Runnable() {
+                    public void run() {
+                        updateChecking = false;
+                        if (updateStatus != null) {
+                            updateStatus.setText(updated > 0
+                                    ? "检测到 " + updated + " 本漫画有未下载章节，点「全部更新」下载"
+                                    : "已是最新（或无法获取章节，可稍后重试）");
+                        }
+                        if (libAdapter != null) libAdapter.notifyDataSetChanged();
+                        Toast.makeText(MainActivity.this,
+                                updated > 0 ? "检测到 " + updated + " 本可更新"
+                                            : "暂未检测到更新", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private static int countUpdated(List<UpdateChecker.Result> rs) {
+        int n = 0;
+        if (rs == null) return 0;
+        for (UpdateChecker.Result r : rs) if (r != null && r.hasUpdate()) n++;
+        return n;
+    }
+
+    /** 【v2.0】选择性更新单本漫画：把它的未下载章节加入队列 */
+    private void updateOneComic(final LocalItem it) {
+        final String pw = UpdateChecker.buildNamePathMap(this).get(it.comic);
+        if (pw == null || pw.isEmpty()) {
+            Toast.makeText(this, "无法确定该漫画的在线标识，请先在详情页打开一次",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (updateStatus != null) updateStatus.setText("正在检测「" + it.comic + "」的更新…");
+        net.execute(new Runnable() {
+            public void run() {
+                final int[] added = new int[]{0};
+                try {
+                    Api api = Prefs.getApi(MainActivity.this);
+                    List<Api.Chapter> remote = api.chaptersFast(pw);
+                    Set<String> local = new java.util.HashSet<String>();
+                    for (String cn : it.chapters) local.add(UpdateChecker.normalize(cn));
+                    if (remote != null) {
+                        for (Api.Chapter ch : remote) {
+                            if (ch == null || ch.uuid == null || ch.uuid.isEmpty()) continue;
+                            if (local.contains(UpdateChecker.normalize(ch.name))) continue;
+                            Downloader.Task t = new Downloader.Task();
+                            t.comicName = it.comic;
+                            t.pathWord = pw;
+                            t.chapterUuid = ch.uuid;
+                            t.chapterName = ch.name;
+                            if (Downloader.get(MainActivity.this).enqueue(t)) added[0]++;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (updateStatus != null) {
+                            updateStatus.setText(added[0] > 0
+                                    ? "「" + it.comic + "」已加入 " + added[0] + " 个更新任务"
+                                    : "「" + it.comic + "」暂无新章节");
+                        }
+                        Toast.makeText(MainActivity.this,
+                                added[0] > 0 ? "已加入 " + added[0] + " 个章节"
+                                             : "暂无新章节", Toast.LENGTH_SHORT).show();
+                        refreshDownloadPage();
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * 【v2.0】一键全部更新：把所有检测到未下载章节的漫画加入下载队列。
+     * 未检测过时先检测；检测中则提示。
+     */
+    private void updateAllComics() {
+        if (updateChecking) {
+            Toast.makeText(this, "正在检测中，请稍候", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<LocalItem> snapshot = new ArrayList<>(libItems);
+        if (snapshot.isEmpty()) {
+            Toast.makeText(this, "书架还没有已下载的漫画", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (updateStatus != null) updateStatus.setText("正在准备更新任务…");
+        net.execute(new Runnable() {
+            public void run() {
+                final Map<String, String> map = UpdateChecker.buildNamePathMap(MainActivity.this);
+                final int[] added = new int[]{0};
+                final int[] comics = new int[]{0};
+                for (LocalItem it : snapshot) {
+                    String pw = map.get(it.comic);
+                    if (pw == null || pw.isEmpty()) continue;   // 无法定位 pathWord 的跳过
+                    try {
+                        Api api = Prefs.getApi(MainActivity.this);
+                        List<Api.Chapter> remote = api.chaptersFast(pw);
+                        if (remote == null || remote.isEmpty()) continue;
+                        Set<String> local = new java.util.HashSet<String>();
+                        for (String cn : it.chapters) local.add(UpdateChecker.normalize(cn));
+                        int cAdded = 0;
+                        for (Api.Chapter ch : remote) {
+                            if (ch == null || ch.uuid == null || ch.uuid.isEmpty()) continue;
+                            if (local.contains(UpdateChecker.normalize(ch.name))) continue;
+                            Downloader.Task t = new Downloader.Task();
+                            t.comicName = it.comic;
+                            t.pathWord = pw;
+                            t.chapterUuid = ch.uuid;
+                            t.chapterName = ch.name;
+                            if (Downloader.get(MainActivity.this).enqueue(t)) {
+                                added[0]++;
+                                cAdded++;
+                            }
+                        }
+                        if (cAdded > 0) comics[0]++;
+                    } catch (Exception ignored) {
+                    }
+                }
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (updateStatus != null) {
+                            updateStatus.setText(added[0] > 0
+                                    ? "已加入 " + added[0] + " 个章节更新任务（" + comics[0] + " 本漫画）"
+                                    : "没有检测到可更新的章节");
+                        }
+                        Toast.makeText(MainActivity.this,
+                                added[0] > 0 ? "已加入 " + added[0] + " 个更新任务"
+                                             : "没有可更新的章节", Toast.LENGTH_SHORT).show();
+                        refreshDownloadPage();
+                    }
+                });
+            }
+        });
     }
 
     private void loadLibrary() {
@@ -1870,6 +2282,71 @@ public class MainActivity extends Activity implements Downloader.Listener {
      * 登录走 Api.login()（密码 Base64(pwd-salt) + form-urlencoded），
      * 成功后 token 存 Prefs，getApi() 会把它注入每个请求的 authorization 头。
      */
+    /**
+     * 【v3.1】重置/删除漫画源配置：恢复默认域名与线路，清掉源同步缓存。
+     * 对应 Venera 卡片右上角的删除图标。
+     */
+    private void confirmResetSource() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("重置漫画源")
+                .setMessage("将恢复默认 API 域名与线路，并清除源同步记录。\n"
+                        + "已下载的漫画与阅读进度不受影响。")
+                .setPositiveButton("重置", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        Api.Host def = Api.BUILTIN_HOSTS[0];
+                        Prefs.setHost(MainActivity.this, def.name, def.url);
+                        Prefs.setRegionOverride(MainActivity.this, "");
+                        Prefs.setSourceVersion(MainActivity.this, "");
+                        Prefs.setAutoApiHost(MainActivity.this, "");
+                        Prefs.setAutoRegion(MainActivity.this, "");
+                        Toast.makeText(MainActivity.this, "已重置为默认源",
+                                Toast.LENGTH_SHORT).show();
+                        refreshSettingsPage();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /**
+     * 【v3.1】API 地址管理对话框：在 Venera 风格卡片的「API地址 ✎」入口打开。
+     * 集中提供：切换内置域名、添加自定义域名、删除自定义域名、测速。
+     */
+    private void showApiManagerDialog() {
+        final List<Api.Host> hosts = Prefs.allHosts(this);
+        final List<String> rows = new ArrayList<String>();
+        for (Api.Host h : hosts) {
+            String mark = h.name.equals(Prefs.hostName(this)) ? "● " : "○ ";
+            rows.add(mark + h.name + "  [" + ("3".equals(h.platform) ? "App" : "Web") + "]");
+        }
+        rows.add("＋ 添加自定义 API…");
+        rows.add("⚡ 测速并自动选最快");
+
+        final ArrayAdapter<String> ad = new ArrayAdapter<String>(this,
+                android.R.layout.simple_list_item_1, rows);
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                .setTitle("API 地址管理")
+                .setAdapter(ad, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int i) {
+                        if (i < hosts.size()) {
+                            Api.Host h = hosts.get(i);
+                            Prefs.setHost(MainActivity.this, h.name, h.url);
+                            Prefs.setRegionOverride(MainActivity.this, "");
+                            Toast.makeText(MainActivity.this,
+                                    "已切换到 " + h.name, Toast.LENGTH_SHORT).show();
+                            refreshSettingsPage();
+                        } else if (i == hosts.size()) {
+                            showAddApiDialog();
+                        } else {
+                            startActivity(new Intent(MainActivity.this, SpeedTestActivity.class));
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.show();
+    }
+
     private View buildAccountCard() {
         LinearLayout card = Ui.vertical(this);
         card.setBackground(Ui.round(Ui.CARD, 14, this));
@@ -1917,8 +2394,12 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 .setMessage("退出后收藏同步等功能不可用，本地已下载的漫画不受影响。")
                 .setPositiveButton("退出", new android.content.DialogInterface.OnClickListener() {
                     public void onClick(android.content.DialogInterface d, int w) {
+                        String acct = Prefs.userName(MainActivity.this);
                         Prefs.logout(MainActivity.this);
-                        Toast.makeText(MainActivity.this, "已退出登录", Toast.LENGTH_SHORT).show();
+                        // 【v1.8】登出：只清在线收藏缓存，本地收藏/阅读记录一条不动
+                        if (!acct.isEmpty()) OnlineFavStore.clear(MainActivity.this, acct);
+                        Toast.makeText(MainActivity.this, "已退出登录（本地收藏保留）",
+                                Toast.LENGTH_SHORT).show();
                         refreshSettingsPage();
                     }
                 })
@@ -1992,9 +2473,38 @@ public class MainActivity extends Activity implements Downloader.Listener {
                             Prefs.setToken(MainActivity.this, ftk);
                             Prefs.setUserName(MainActivity.this, user);
                             if (dlg != null) dlg.dismiss();
-                            Toast.makeText(MainActivity.this, "登录成功",
+                            Toast.makeText(MainActivity.this, "登录成功，正在同步收藏…",
                                     Toast.LENGTH_SHORT).show();
                             refreshSettingsPage();
+                            // 【v1.8】登录成功 → 立即后台拉取服务端收藏并合并展示
+                            new SyncApi(getApplicationContext()).fetchCollectComics(
+                                    new SyncApi.Callback<List<OnlineFavStore.OnlineFav>>() {
+                                public void onSuccess(List<OnlineFavStore.OnlineFav> data) {
+                                    runOnUiThread(new Runnable() {
+                                        public void run() {
+                                            // 刷新书架（若当前在书架页则重建）
+                                            pages.set(4, buildLibrary());
+                                            if (curTab == 4) {
+                                                content.removeAllViews();
+                                                content.addView(pages.get(4));
+                                            }
+                                            Toast.makeText(MainActivity.this,
+                                                    "已同步 " + (data == null ? 0 : data.size())
+                                                            + " 条在线收藏",
+                                                    Toast.LENGTH_SHORT).show();
+                                        }
+                                    });
+                                }
+                                public void onFailure(String msg) {
+                                    runOnUiThread(new Runnable() {
+                                        public void run() {
+                                            Toast.makeText(MainActivity.this,
+                                                    "收藏同步失败：" + msg,
+                                                    Toast.LENGTH_SHORT).show();
+                                        }
+                                    });
+                                }
+                            });
                         } else {
                             Toast.makeText(MainActivity.this,
                                     "登录失败：" + err, Toast.LENGTH_LONG).show();
@@ -2003,6 +2513,211 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 });
             }
         }, "login").start();
+    }
+
+    /**
+     * 【v2.8】源自动更新卡片。
+     *
+     * 数据源：Venera 官方的 `index.json`（登记版本号）+ `copy_manga.js`（默认配置）。
+     * 只做文本解析，不执行 js。
+     */
+    private View buildSourceCard() {
+        LinearLayout card = Ui.vertical(this);
+        card.setBackground(Ui.round(Ui.CARD, 14, this));
+        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+
+        LinearLayout head = Ui.horizontal(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(Ui.text(this, "源配置（拷贝漫画）", 15, Ui.TEXT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        String ver = Prefs.sourceVersion(this);
+        head.addView(Ui.text(this, ver.isEmpty() ? "未同步" : "v" + ver,
+                12, ver.isEmpty() ? Ui.TEXT2 : Ui.SUCCESS, false));
+        card.addView(head);
+
+        long at = Prefs.sourceUpdatedAt(this);
+        String when = at == 0 ? "尚未拉取" : android.text.format.DateFormat
+                .format("MM-dd HH:mm", at).toString();
+        String host = Prefs.autoApiHost(this);
+        String rg = Prefs.autoRegion(this);
+        StringBuilder sb = new StringBuilder();
+        sb.append("上次同步：").append(when);
+        if (!host.isEmpty()) sb.append("\n默认 API：").append(host);
+        if (!rg.isEmpty()) sb.append("　线路：").append("1".equals(rg) ? "国内" : "海外");
+        TextView info = Ui.text(this, sb.toString(), 11.5f, Ui.TEXT2, false);
+        info.setPadding(0, Ui.dp(this, 6), 0, 0);
+        card.addView(info);
+
+        // ---- 【v2.8】线路切换（对齐 Venera 的 region 设置）----
+        LinearLayout rowRg = Ui.horizontal(this);
+        rowRg.setGravity(Gravity.CENTER_VERTICAL);
+        rowRg.setPadding(0, Ui.dp(this, 12), 0, 0);
+        LinearLayout rgLeft = Ui.vertical(this);
+        rgLeft.addView(Ui.text(this, "线路", 14, Ui.TEXT, false));
+        TextView rgHint = Ui.text(this, "国内线路需额外换取 request_id（多一次请求）",
+                11, Ui.TEXT2, false);
+        rgHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        rgLeft.addView(rgHint);
+        rowRg.addView(rgLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final String[] rgVals = {"0", "1"};
+        final String[] rgNames = {"海外", "国内"};
+        final String[] rgHosts = {"拷贝漫画·海外", "拷贝漫画·国内"};
+        final TextView[] rgViews = new TextView[2];
+        // 当前线路 = 当前入口自身的 region（单一真相源，避免"域名选海外、线路选国内"的矛盾）
+        String cur = "0";
+        for (Api.Host h : Prefs.allHosts(this)) {
+            if (h.name.equals(Prefs.hostName(this))) { cur = h.region; break; }
+        }
+        LinearLayout rgBtns = Ui.horizontal(this);
+        for (int i = 0; i < 2; i++) {
+            final int idx = i;
+            final boolean on = rgVals[i].equals(cur);
+            TextView t = Ui.text(this, rgNames[i], 12.5f, on ? Color.WHITE : Ui.TEXT2, on);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(this, 14), Ui.dp(this, 7), Ui.dp(this, 14), Ui.dp(this, 7));
+            t.setBackground(on ? Ui.round(Ui.PRIMARY, 12, this)
+                               : Ui.round(Color.parseColor("#F0F0F5"), 12, this));
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp2.rightMargin = Ui.dp(this, 6);
+            rgViews[i] = t;
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    // 线路与入口保持一致：直接切到对应的内置入口（region 随入口走）
+                    Api.Host target = null;
+                    for (Api.Host h : Prefs.allHosts(MainActivity.this)) {
+                        if (h.name.equals(rgHosts[idx])) { target = h; break; }
+                    }
+                    if (target == null) return;
+                    Prefs.setRegionOverride(MainActivity.this, "");
+                    Prefs.setHost(MainActivity.this, target.name, target.url);
+                    Toast.makeText(MainActivity.this,
+                            "已切换到" + rgNames[idx] + "线路（" + target.name + "）",
+                            Toast.LENGTH_SHORT).show();
+                    refreshSettingsPage();
+                }
+            });
+            rgBtns.addView(t, lp2);
+        }
+        rowRg.addView(rgBtns);
+        card.addView(rowRg);
+
+        TextView btn = Ui.text(this, "检查更新", 13.5f, Color.WHITE, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        btn.setBackground(Ui.round(Ui.PRIMARY, 12, this));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 12);
+        btn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { checkSourceUpdate(true); }
+        });
+        card.addView(btn, lp);
+        return card;
+    }
+
+    /** 检查源更新；silent=true 时不弹「已是最新」的提示（用于启动时静默检查） */
+    private void checkSourceUpdate(final boolean manual) {
+        final android.app.ProgressDialog pd = manual
+                ? android.app.ProgressDialog.show(this, null, "正在检查源更新…", true, false)
+                : null;
+        new Thread(new Runnable() {
+            public void run() {
+                final SourceUpdater.Result r =
+                        SourceUpdater.checkAndUpdate(getApplicationContext(), manual);
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (pd != null) pd.dismiss();
+                        if (!r.checked) {
+                            if (manual) Toast.makeText(MainActivity.this,
+                                    "检查失败：" + r.error, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        if (r.updated) {
+                            Toast.makeText(MainActivity.this,
+                                    "已同步源配置 v" + r.remoteVersion
+                                            + (r.region.isEmpty() ? ""
+                                               : "（" + ("1".equals(r.region) ? "国内" : "海外") + "线路）"),
+                                    Toast.LENGTH_LONG).show();
+                            refreshSettingsPage();
+                        } else if (manual) {
+                            Toast.makeText(MainActivity.this,
+                                    "已是最新版本 v" + r.remoteVersion, Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+            }
+        }, "src-update").start();
+    }
+
+    /** 【v2.2】间隔设置行的值变更回调 */
+    private interface IntervalChange { void on(int value); }
+
+    /**
+     * 【v2.2】构建间隔设置行（章节=秒 / 图片=毫秒共用）。
+     * 显示格式：秒→"Ns"，毫秒→"Nms"；步进与范围由参数决定。
+     */
+    private View buildIntervalRow(String label, String hint, int current,
+                                  int step, int min, int max, boolean millis,
+                                  final IntervalChange change) {
+        LinearLayout row = Ui.horizontal(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout left = Ui.vertical(this);
+        left.addView(Ui.text(this, label, 14, Ui.TEXT, false));
+        TextView h = Ui.text(this, hint, 11, Ui.TEXT2, false);
+        h.setPadding(0, Ui.dp(this, 3), 0, 0);
+        left.addView(h);
+        row.addView(left, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView val = Ui.text(this,
+                millis ? current + "ms" : current + "s", 15, Ui.PRIMARY, true);
+        val.setGravity(Gravity.CENTER);
+        val.setPadding(Ui.dp(this, 8), Ui.dp(this, 5), Ui.dp(this, 8), Ui.dp(this, 5));
+        val.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(
+                Ui.dp(this, millis ? 68 : 52), ViewGroup.LayoutParams.WRAP_CONTENT);
+        vp.rightMargin = Ui.dp(this, 6);
+        val.setLayoutParams(vp);
+        row.addView(val);
+
+        TextView minus = Ui.text(this, "−", 17, Ui.PRIMARY, true);
+        minus.setGravity(Gravity.CENTER);
+        minus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        minus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        minus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String cur = val.getText().toString();
+                int n;
+                try { n = Integer.parseInt(cur.replace("ms", "").replace("s", "")); }
+                catch (Exception e) { n = 0; }
+                n = Math.max(min, n - step);
+                change.on(n);
+                val.setText(millis ? n + "ms" : n + "s");
+            }
+        });
+        row.addView(minus);
+
+        TextView plus = Ui.text(this, "+", 17, Ui.PRIMARY, true);
+        plus.setGravity(Gravity.CENTER);
+        plus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        plus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        plus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String cur = val.getText().toString();
+                int n;
+                try { n = Integer.parseInt(cur.replace("ms", "").replace("s", "")); }
+                catch (Exception e) { n = 0; }
+                n = Math.min(max, n + step);
+                change.on(n);
+                val.setText(millis ? n + "ms" : n + "s");
+            }
+        });
+        row.addView(plus);
+        return row;
     }
 
     private View buildSettings() {
@@ -2014,86 +2729,28 @@ public class MainActivity extends Activity implements Downloader.Listener {
         page.addView(Ui.text(this, "设置", 19, Ui.TEXT, true));
         page.addView(Ui.space(this, 12));
 
-        // ---- 【v2.7】账号 ----
-        page.addView(buildAccountCard());
-        page.addView(Ui.space(this, 14));
-
-        // ---- API 管理 ----
-        LinearLayout apiCard = Ui.vertical(this);
-        apiCard.setBackground(Ui.round(Ui.CARD, 14, this));
-        apiCard.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
-
-        LinearLayout apiHead = Ui.horizontal(this);
-        apiHead.setGravity(Gravity.CENTER_VERTICAL);
-        apiHead.addView(Ui.text(this, "API 域名", 15, Ui.TEXT, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView addBtn = Ui.text(this, "+ 添加", 12.5f, Ui.PRIMARY, true);
-        addBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        addBtn.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 16, this));
-        addBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { showAddApiDialog(); }
-        });
-        apiHead.addView(addBtn);
-        apiCard.addView(apiHead);
-
-        LinearLayout apiRow = Ui.horizontal(this);
-        apiRow.setGravity(Gravity.CENTER_VERTICAL);
-        apiRow.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 6));
-
-        final List<Api.Host> hosts = Prefs.allHosts(this);
-        final Spinner sp = new Spinner(this);
-        final List<String> names = new ArrayList<>();
-        for (Api.Host h : hosts) names.add(h.name);
-        sp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
-        for (int i = 0; i < hosts.size(); i++) {
-            if (hosts.get(i).name.equals(Prefs.hostName(this))) { sp.setSelection(i); break; }
-        }
-        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            public void onItemSelected(AdapterView<?> p, View v, int i, long id) {
-                if (i >= 0 && i < hosts.size()) {
-                    Api.Host h = hosts.get(i);
-                    Prefs.setHost(MainActivity.this, h.name, h.url);
-                }
+        // ---- 【v3.1】漫画源设置卡片（Venera 风格，API 管理入口醒目）----
+        SourceSettingsCard sourceCard = new SourceSettingsCard(this, new SourceSettingsCard.Callback() {
+            public void onRefreshSource() { checkSourceUpdate(true); }
+            public void onResetSource() { confirmResetSource(); }
+            public void onEditApiAddress() { showApiManagerDialog(); }
+            public void onClearDevice() {
+                Prefs.clearDeviceFingerprint(MainActivity.this);
+                Toast.makeText(MainActivity.this, "已清除，下次请求会重新生成",
+                        Toast.LENGTH_SHORT).show();
             }
-            public void onNothingSelected(AdapterView<?> p) { }
-        });
-        apiRow.addView(sp, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView delBtn = Ui.text(this, "删除", 12.5f, Color.parseColor("#C62828"), true);
-        delBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        delBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                Api.Host cur = hosts.get(sp.getSelectedItemPosition());
-                if (cur.builtin) {
-                    Toast.makeText(MainActivity.this, "内置域名不可删除", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                Prefs.removeCustomHost(MainActivity.this, cur.name);
-                pages.set(5, buildSettings());
-                content.removeAllViews();
-                content.addView(pages.get(5));
-                Toast.makeText(MainActivity.this, "已删除 " + cur.name, Toast.LENGTH_SHORT).show();
+            public void onRelogin() { showLoginDialog(); }
+            public void onLogout() {
+                if (Prefs.loggedIn(MainActivity.this)) confirmLogout();
+                else Toast.makeText(MainActivity.this, "当前未登录",
+                        Toast.LENGTH_SHORT).show();
             }
-        });
-        apiRow.addView(delBtn);
-
-        TextView testBtn = Ui.text(this, "⚡ 测速", 12.5f, Color.WHITE, true);
-        testBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        testBtn.setBackground(Ui.round(Ui.PRIMARY, 16, this));
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Ui.dp(this, 8);
-        testBtn.setLayoutParams(tlp);
-        testBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
+            public void onOpenSpeedTest() {
                 startActivity(new Intent(MainActivity.this, SpeedTestActivity.class));
             }
+            public void onSettingChanged() { refreshSettingsPage(); }
         });
-        apiRow.addView(testBtn);
-        apiCard.addView(apiRow);
-        page.addView(apiCard);
-
+        page.addView(sourceCard.build());
         page.addView(Ui.space(this, 14));
 
         // ---- 其它设置 ----
@@ -2101,66 +2758,7 @@ public class MainActivity extends Activity implements Downloader.Listener {
         card.setBackground(Ui.round(Ui.CARD, 14, this));
         card.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
 
-        LinearLayout row2 = Ui.horizontal(this);
-        row2.setGravity(Gravity.CENTER_VERTICAL);
-        row2.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        row2.addView(Ui.text(this, "高清画质（c1500x.webp）", 14, Ui.TEXT, false),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch sw = new Switch(this);
-        sw.setChecked(Prefs.highQuality(this));
-        sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
-            public void onCheckedChanged(android.widget.CompoundButton b, boolean v) {
-                Prefs.setHighQuality(MainActivity.this, v);
-            }
-        });
-        row2.addView(sw);
-        card.addView(row2);
-        card.addView(Ui.divider(this, Ui.DIVIDER));
-
-        // ---- 【v2.7】设备指纹轮换（对齐 Venera auto_clear_device_info）----
-        LinearLayout rowDev = Ui.horizontal(this);
-        rowDev.setGravity(Gravity.CENTER_VERTICAL);
-        rowDev.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        LinearLayout devLeft = Ui.vertical(this);
-        devLeft.addView(Ui.text(this, "每次请求后自动清除设备信息", 14, Ui.TEXT, false));
-        TextView devHint = Ui.text(this, "每次请求都换一套设备指纹，降低被关联识别的概率（可能影响登录稳定性）",
-                11, Ui.TEXT2, false);
-        devHint.setPadding(0, Ui.dp(this, 3), 0, 0);
-        devLeft.addView(devHint);
-        rowDev.addView(devLeft, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch swDev = new Switch(this);
-        swDev.setChecked(Prefs.autoClearDevice(this));
-        swDev.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
-            public void onCheckedChanged(android.widget.CompoundButton b, boolean v) {
-                Prefs.setAutoClearDevice(MainActivity.this, v);
-                Toast.makeText(MainActivity.this,
-                        v ? "已开启：每次请求后轮换设备指纹" : "已关闭：设备指纹保持固定",
-                        Toast.LENGTH_SHORT).show();
-            }
-        });
-        rowDev.addView(swDev);
-        card.addView(rowDev);
-        card.addView(Ui.divider(this, Ui.DIVIDER));
-
-        // 手动清除设备信息
-        LinearLayout rowClear = Ui.horizontal(this);
-        rowClear.setGravity(Gravity.CENTER_VERTICAL);
-        rowClear.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        rowClear.addView(Ui.text(this, "清除设备信息", 14, Ui.TEXT, false),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView clearBtn = Ui.text(this, "点击清除", 12.5f, Ui.PRIMARY, true);
-        clearBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        clearBtn.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 10, this));
-        clearBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                Prefs.clearDeviceFingerprint(MainActivity.this);
-                Toast.makeText(MainActivity.this, "已清除，下次请求会重新生成",
-                        Toast.LENGTH_SHORT).show();
-            }
-        });
-        rowClear.addView(clearBtn);
-        card.addView(rowClear);
+        // ---- 【v3.1】画质/设备信息已上移到漫画源卡片，避免重复 ----
 
         // ---- 阅读模式（全局）----
         LinearLayout rowMode = Ui.horizontal(this);
@@ -2218,6 +2816,20 @@ public class MainActivity extends Activity implements Downloader.Listener {
                     : Ui.round(Color.parseColor("#F2F3F8"), 16, this));
         }
         card.addView(rowMode);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 【v2.2】下载间隔：章节(秒) / 图片(毫秒) 分开设置 ----
+        card.addView(buildIntervalRow("章节间隔", "每完成一个章节后等待秒数（0-60s）",
+                Prefs.chapterIntervalSec(this), 1, 0, 60, false,
+                new IntervalChange() {
+                    public void on(int v) { Prefs.setChapterIntervalSec(MainActivity.this, v); }
+                }));
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+        card.addView(buildIntervalRow("图片间隔", "每张图片之间的等待（0-10000ms，可精确到毫秒）",
+                Prefs.imageIntervalMs(this), 100, 0, 10000, true,
+                new IntervalChange() {
+                    public void on(int v) { Prefs.setImageIntervalMs(MainActivity.this, v); }
+                }));
         card.addView(Ui.divider(this, Ui.DIVIDER));
 
         // ---- 并发下载数 ----
@@ -2378,64 +2990,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
         card.addView(rowDelay);
         card.addView(Ui.divider(this, Ui.DIVIDER));
 
-        // ---- 【v1.7】请求伪装开关 ----
-        LinearLayout rowCam = Ui.horizontal(this);
-        rowCam.setGravity(Gravity.CENTER_VERTICAL);
-        rowCam.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        LinearLayout camLeft = Ui.vertical(this);
-        camLeft.addView(Ui.text(this, "请求伪装", 14, Ui.TEXT, false));
-        TextView camHint = Ui.text(this, "随机化 UA / 请求头 / 请求节奏，降低被风控概率",
-                11, Ui.TEXT2, false);
-        camHint.setPadding(0, Ui.dp(this, 3), 0, 0);
-        camLeft.addView(camHint);
-        rowCam.addView(camLeft, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        final TextView camSwitch = Ui.text(this,
-                Prefs.camouflage(this) ? "开" : "关", 14, Ui.PRIMARY, true);
-        camSwitch.setGravity(Gravity.CENTER);
-        camSwitch.setPadding(Ui.dp(this, 18), Ui.dp(this, 6), Ui.dp(this, 18), Ui.dp(this, 6));
-        camSwitch.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
-        camSwitch.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                boolean now = !Prefs.camouflage(MainActivity.this);
-                Prefs.setCamouflage(MainActivity.this, now);
-                Camouflage.setEnabled(now);
-                camSwitch.setText(now ? "开" : "关");
-            }
-        });
-        rowCam.addView(camSwitch);
-        card.addView(rowCam);
-        card.addView(Ui.divider(this, Ui.DIVIDER));
-
-        // ---- 【v1.7】动态地址变换开关 ----
-        LinearLayout rowRot = Ui.horizontal(this);
-        rowRot.setGravity(Gravity.CENTER_VERTICAL);
-        rowRot.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        LinearLayout rotLeft = Ui.vertical(this);
-        rotLeft.addView(Ui.text(this, "动态地址变换", 14, Ui.TEXT, false));
-        TextView rotHint = Ui.text(this, "失败域名自动冷却并轮换入口，应对 IP 封禁",
-                11, Ui.TEXT2, false);
-        rotHint.setPadding(0, Ui.dp(this, 3), 0, 0);
-        rotLeft.addView(rotHint);
-        rowRot.addView(rotLeft, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        final TextView rotSwitch = Ui.text(this,
-                Prefs.endpointRotation(this) ? "开" : "关", 14, Ui.PRIMARY, true);
-        rotSwitch.setGravity(Gravity.CENTER);
-        rotSwitch.setPadding(Ui.dp(this, 18), Ui.dp(this, 6), Ui.dp(this, 18), Ui.dp(this, 6));
-        rotSwitch.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
-        rotSwitch.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                boolean now = !Prefs.endpointRotation(MainActivity.this);
-                Prefs.setEndpointRotation(MainActivity.this, now);
-                EndpointPool.setEnabled(now);
-                rotSwitch.setText(now ? "开" : "关");
-            }
-        });
-        rowRot.addView(rotSwitch);
-        card.addView(rowRot);
-        card.addView(Ui.divider(this, Ui.DIVIDER));
-
+        // 【v2.1】请求伪装 / 动态地址变换已上移到顶部「漫画源」卡片，
+        //   这里不再重复定义开关，避免两处状态不一致（单一真相源 = Prefs）。
         LinearLayout row3 = Ui.vertical(this);
         row3.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
         row3.addView(Ui.text(this, "下载目录", 14, Ui.TEXT, false));
@@ -2467,6 +3023,55 @@ public class MainActivity extends Activity implements Downloader.Listener {
                         });
                     }
                 }).start();
+            }
+        });
+
+        // 【v1.9】一键清空下载目录（只删 App 专属目录，二次确认，不可恢复）
+        Button clearDownloads = new Button(this);
+        clearDownloads.setText("一键清空下载目录");
+        clearDownloads.setAllCaps(false);
+        clearDownloads.setTextSize(14);
+        clearDownloads.setTextColor(Color.parseColor("#C62828"));
+        clearDownloads.setBackgroundResource(R.drawable.btn_ghost);
+        page.addView(clearDownloads, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        clearDownloads.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final File dir = Downloader.rootDir(MainActivity.this);
+                final int fileCount = countFilesRec(dir);
+                if (fileCount == 0) {
+                    Toast.makeText(MainActivity.this, "下载目录已经是空的", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("清空下载目录")
+                        .setMessage("将删除下载目录中的全部 " + fileCount + " 个文件（含已下载漫画）。\n"
+                                + "此操作不可恢复，本地收藏与阅读进度不受影响。\n"
+                                + "路径：" + dir.getAbsolutePath())
+                        .setPositiveButton("确认清空", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) {
+                                // 先清空下载队列，避免边删边写；持久化也一并清理
+                                Downloader dl = Downloader.get(MainActivity.this);
+                                dl.queue.clear();
+                                Prefs.putRaw(MainActivity.this, "dl_queue_v18", "[]");
+                                new Thread(new Runnable() {
+                                    public void run() {
+                                        deleteRec(dir);
+                                        if (!dir.exists()) dir.mkdirs();
+                                        ui.post(new Runnable() {
+                                            public void run() {
+                                                Toast.makeText(MainActivity.this,
+                                                        "下载目录已清空（" + fileCount + " 个文件）",
+                                                        Toast.LENGTH_SHORT).show();
+                                                refreshDownloadPage();
+                                            }
+                                        });
+                                    }
+                                }, "clear-downloads").start();
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
             }
         });
 
@@ -2573,6 +3178,16 @@ public class MainActivity extends Activity implements Downloader.Listener {
             if (fs != null) for (File c : fs) deleteRec(c);
         }
         f.delete();
+    }
+
+    /** 【v1.9】递归统计文件数（清空下载目录二次确认时展示影响范围） */
+    private int countFilesRec(File f) {
+        if (f == null || !f.exists()) return 0;
+        if (f.isFile()) return 1;
+        int n = 0;
+        File[] fs = f.listFiles();
+        if (fs != null) for (File c : fs) n += countFilesRec(c);
+        return n;
     }
 
     // ---------------- 跳转 ----------------

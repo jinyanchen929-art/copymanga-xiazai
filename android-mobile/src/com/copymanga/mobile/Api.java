@@ -26,7 +26,7 @@ public class Api {
         public ApiError(String m) { super(m); }
     }
 
-    public static final class Comic {
+    public static class Comic {
         public String name = "";
         public String pathWord = "";
         public String cover = "";
@@ -34,6 +34,9 @@ public class Api {
         public String status = "";
         public long popular = 0;
         public String brief = "";
+        /** 【v1.8】本地收藏可选字段（老数据缺省 0 / ""） */
+        public long addedAt = 0;
+        public String uuid = "";
     }
 
     public static final class Chapter {
@@ -44,32 +47,48 @@ public class Api {
     }
 
     /** 域名条目（内置 + 用户自定义）
-     *  platform: "1" = Web API（无签名，与网页共享用户库）；"3" = App API（HMAC 签名） */
+     *  platform: "1" = Web API（无签名，与网页共享用户库）；"3" = App API（HMAC 签名）
+     *  region:   "0" = 海外线路（默认，无需 request_id）；"1" = 国内线路（需 request_id） */
     public static final class Host {
         public final String name;
         public final String url;
         public final boolean builtin;
         public final String platform;
         public final String version;
+        /** 【v2.8】CDN 线路：0=海外 / 1=国内 */
+        public final String region;
 
         public Host(String name, String url, boolean builtin) {
-            this(name, url, builtin, "1", "2025.08.15");
+            this(name, url, builtin, "1", "2025.08.15", "1");
         }
 
         public Host(String name, String url, boolean builtin, String platform, String version) {
+            this(name, url, builtin, platform, version, "0");
+        }
+
+        public Host(String name, String url, boolean builtin,
+                    String platform, String version, String region) {
             this.name = name;
             this.url = url;
             this.builtin = builtin;
             this.platform = platform == null ? "1" : platform;
             this.version = version == null ? "2025.08.15" : version;
+            this.region = region == null ? "0" : region;
         }
 
         public boolean isApp() { return "3".equals(platform); }
     }
 
-    /** 内置域名（与桌面端一致：4 个 Web + 4 个 App） */
+    /** 内置域名（4 个 Web + 4 个 App + 2 个拷贝官方海外/国内入口）
+     *
+     *  ⚠️ 顺序很重要：`Prefs.hostName()` 的默认值取 `BUILTIN_HOSTS[0]`，
+     *  所以**第 0 项必须是实际最可用的入口**。
+     *  v2.8 曾把"拷贝漫画·海外/国内"插到最前，默认线路因此从 api.copy4000.com
+     *  变成 api.copy202601.com（该线路实测 total:0、图片 CDN 也不可用），
+     *  表现为"默认线路下图片全白"。现已移到数组末尾。
+     */
     public static final Host[] BUILTIN_HOSTS = {
-            // ---- Web API (platform=1) ----
+            // ---- Web API (platform=1) ← 默认走这里（图片 CDN 最稳） ----
             new Host("api.copy4000.com", "https://api.copy4000.com/api/v3", true, "1", "2025.08.15"),
             new Host("api.2025copy.com", "https://api.2025copy.com/api/v3", true, "1", "2025.08.15"),
             new Host("api.copy3000.com", "https://api.copy3000.com/api/v3", true, "1", "2025.08.15"),
@@ -77,10 +96,20 @@ public class Api {
             // ---- mangacopy 系（與拷貝漫畫同源，Web API 兼容）----
             new Host("api.mangacopy.com", "https://api.mangacopy.com/api/v3", true, "1", "2025.08.15"),
             // ---- App API (platform=3，Venera 风格签名) ----
-            new Host("api.copy202601.com", "https://api.copy202601.com/api/v3", true, "3", "3.0.6"),
             new Host("api.manga2026.xyz", "https://api.manga2026.xyz/api/v3", true, "3", "3.0.6"),
+            new Host("api.2024manga.com", "https://api.2024manga.com/api/v3", true, "3", "3.0.6"),
+            new Host("api.copy202601.com", "https://api.copy202601.com/api/v3", true, "3", "3.0.6"),
             new Host("api.copy2000.online", "https://api.copy2000.online/api/v3", true, "3", "3.0.6"),
-            new Host("api.2024manga.com", "https://api.2024manga.com/api/v3", true, "3", "3.0.6")
+            // ---- 【v3.0 修复】海外/国内线路入口 ----
+            //   旧实现两个入口都用 api.copy202601.com + platform=3（App API），
+            //   实测 chapter2 恒返回 results:null → 两种线路都拿不到图片。
+            //   根因：拷贝服务端目前只经 Web API(platform=1) 下发 chapter2 contents；
+            //   App API 域名虽 HTTP 200 但业务体为空。Venera 1.4.3 的
+            //   network2 下发虽推荐 copy202601，但那是 App 签名线路，同样取不到图。
+            //   这里改为 Web API 域名并用 region 头区分线路，两种入口都能返回完整
+            //   contents（实测 api.copy4000.com region=0/1 均为 52 张图）。
+            new Host("拷贝漫画·海外", "https://api.copy4000.com/api/v3", true, "1", "2025.08.15", "0"),
+            new Host("拷贝漫画·国内", "https://api.copy4000.com/api/v3", true, "1", "2025.08.15", "1")
     };
 
     /** User-Agent —— 与桌面端 copymanga_app.py 完全一致（COPY/3.0.6）。
@@ -246,6 +275,8 @@ public class Api {
     public int lastRankHostIdx = -1;
     /** 设备指纹持久化用（App API 需要） */
     public android.content.Context ctx;
+    /** 【v2.8】CDN 线路：0=海外 / 1=国内（对齐 Venera 的 region 设置） */
+    public String region = "0";
 
     public Api(String hostName, String baseUrl) {
         this(hostName, baseUrl, "1", "2025.08.15");
@@ -260,9 +291,47 @@ public class Api {
 
     public Api(Host h) {
         this(h.name, h.url, h.platform, h.version);
+        this.region = h.region;
     }
 
     public boolean isAppApi() { return "3".equals(platform); }
+
+    // ---------------- 【v2.8】国内线路的 request_id（对齐 Venera getReqID） ----------------
+
+    /**
+     * 获取国内线路需要的 request_id。
+     * 【修复】统一委托给 CopyApi（Venera 1.4.3 对齐实现）：
+     *  - region=0（海外）返回空串且不发请求；region=1（国内）向 marketing 换取；
+     *  - 按 region 分别缓存 60s，失败时回退上次成功值。
+     * 旧实现要求 path 里预先写好 "request_id=" 占位符才会替换，而手机端所有
+     * 业务 path 都没有该占位符 → 国内线路实际从未带上 request_id。
+     */
+    private String requestId() {
+        return CopyApi.requestId(region);
+    }
+
+    /**
+     * 把 request_id 拼入业务 path（Venera 风格，幂等）。
+     * 【修复】不再依赖占位符：chapter2/comic2/chapters 一律追加 request_id
+     * 查询串，海外为空、国内为真实值；其余接口原样返回。
+     */
+    private String withRequestId(String path) {
+        return CopyApi.withRequestId(path, region);
+    }
+
+    /**
+     * 【v2.9】图片兜底：高清变体（c1500x / c1200x / c2000x）不可用时，
+     * 降级回原始尺寸（各线路的原始 URL 都是 c800x.jpg）。
+     *
+     * 背景：不同线路的图片 CDN 只提供部分尺寸。
+     * 例如默认线路能出图但只有 c800x，而我们把 URL 改成了 c1500x.webp →
+     * 404 → 之前的实现没有回退，整章图片全白。
+     *
+     * @return 需要降级时返回降级后的 URL；本身就是原图/无需降级时返回 null
+     */
+    public static String degradeImageUrl(String url) {
+        return CopyApi.degrade(url);
+    }
 
     /** 全部候选域名（当前域名优先，其余作为回退）
      *  【v1.7】再经过 EndpointPool 动态排序：轮转起点 + 失败冷却，
@@ -300,6 +369,23 @@ public class Api {
             if (h.url.equals("https://" + host + "/api/v3")) return h;
         }
         return null;
+    }
+
+    /**
+     * 【v3.0】章节图片回退专用链：Web API(platform=1) 域名优先。
+     * 实测 App API(platform=3) 域名 chapter2 恒返回 results:null，
+     * 而 Web 域名能返回完整 contents；把 Web 域名排前，避免回退机会
+     * 被无效的 App 域名耗尽。App 域名仍保留在后，便于服务端恢复后自动兼容。
+     */
+    private List<Host> imageFallbackChain() {
+        List<Host> web = new ArrayList<Host>();
+        List<Host> app = new ArrayList<Host>();
+        for (Host h : fallbackChain()) {
+            if ("1".equals(h.platform)) web.add(h);
+            else app.add(h);
+        }
+        web.addAll(app);
+        return web;
     }
 
     // ---------------- 【v2.6】官方线路下发（对齐 Venera refreshAppApi） ----------------
@@ -497,7 +583,11 @@ public class Api {
             c.setRequestProperty("platform", "1");
             c.setRequestProperty("version", ver == null ? appVersion : ver);
             c.setRequestProperty("webp", "1");
-            c.setRequestProperty("region", "1");
+            // 【v3.0 修复】Web API 的 region 必须跟随用户所选线路：
+            //   旧实现写死 "1"，导致"海外"入口实际发国内头，线路切换形同虚设。
+            //   实测 api.copy4000.com 用 region=0/1 均能返回完整 contents，
+            //   但语义上必须与 UI 选择一致（request_id 也据此判定是否换取）。
+            c.setRequestProperty("region", region == null || region.isEmpty() ? "1" : region);
             // 【v2.7】登录态：Web 接口同样靠这个头识别账号（收藏/书架等）
             c.setRequestProperty("authorization", token.isEmpty() ? "Token" : "Token " + token);
             return;
@@ -527,7 +617,8 @@ public class Api {
         c.setRequestProperty("version", appVersion);
         c.setRequestProperty("device", dev[1]);
         c.setRequestProperty("pseudoid", dev[2]);
-        c.setRequestProperty("region", "0");
+        // 【v2.8】按当前入口的线路设置（海外 0 / 国内 1）
+        c.setRequestProperty("region", region);
         c.setRequestProperty("authorization", token.isEmpty() ? "Token" : "Token " + token);
         c.setRequestProperty("umstring", UMSTRING);
         c.setRequestProperty("x-auth-timestamp", tsStr);
@@ -536,6 +627,8 @@ public class Api {
 
     /** 请求一次（带限流与重试）。maxRetry=0 表示不重试。 */
     private JSONObject requestRaw(String baseUrl, String path, int maxRetry) throws Exception {
+        // 【v2.8】国内线路(region=1)需要 request_id；海外线路原样返回
+        path = withRequestId(path);
         // 【v2.4】冷却判断改为**按域名**：只跳过"该域名自己"处于冷却时的请求，
         //   不再全局拦截 —— 否则一个域名被 210 后，换域名也被拦住，只能干等。
         if (EndpointPool.isCooling(baseUrl)) {
@@ -617,7 +710,6 @@ public class Api {
             if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
             body = readAll(in);
             ok = true;
-            rememberGoodHost(baseUrl);
         } catch (ApiError ae) {
             throw ae;
         } catch (java.net.SocketTimeoutException te) {
@@ -651,6 +743,12 @@ public class Api {
             throw new ApiError("接口返回 code=" + codeObj);
         }
         Object results = data.opt("results");
+        // 【v3.0】只在拿到有效业务数据(results 为非空 JSONObject)时才记为"好域名"。
+        //   App API 域名常返回 code=200 但 results:null（空数据），旧实现无条件
+        //   记住，导致坏域名被反复优先选中 → 表现为"无论怎么切线路都白屏"。
+        if (results instanceof JSONObject && ((JSONObject) results).length() > 0) {
+            rememberGoodHost(baseUrl);
+        }
         return results instanceof JSONObject ? (JSONObject) results : data;
     }
 
@@ -1502,6 +1600,133 @@ public class Api {
         }
     }
 
+    // ==================== 【v1.8】账号收藏同步接口 ====================
+    // 复用 requestRaw / requestPostRaw → applyHeaders，自动获得签名头、authorization、
+    // request_id 注入与域名冷却/回退；不另起 HTTP 栈。
+
+    /** 拉取账号收藏列表（分页）。返回 results（total/list），须在工作线程调用。 */
+    public JSONObject collectComics(int offset) throws Exception {
+        return collectComics(offset, "-datetime_updated");
+    }
+
+    /** 拉取账号收藏列表，ordering：-datetime_updated / -datetime_browse。 */
+    public JSONObject collectComics(int offset, String ordering) throws Exception {
+        String ord = (ordering == null || ordering.isEmpty()) ? "-datetime_updated" : ordering;
+        String path = "/member/collect/comics?limit=30&offset=" + Math.max(0, offset)
+                + "&free_type=1&ordering=" + ord;
+        return requestRaw(base, path, 2);
+    }
+
+    /** 取漫画 UUID（增删接口 comic_id 必须是 UUID，不是 pathWord）。 */
+    public String comicUuid(String pathWord) throws Exception {
+        if (pathWord == null || pathWord.isEmpty()) return "";
+        String path = "/comic2/" + pathWord + "?in_mainland=true";
+        JSONObject results = requestRaw(base, path, 2);
+        JSONObject comic = results.optJSONObject("comic");
+        if (comic == null) return "";
+        return comic.optString("uuid", "");
+    }
+
+    /** 收藏 / 取消收藏：isCollect=1 收藏，0 取消。 */
+    public JSONObject collectComic(String uuid, int isCollect) throws Exception {
+        if (uuid == null || uuid.isEmpty()) throw new ApiError("缺少漫画 UUID，无法同步收藏");
+        String auth = URLEncoder.encode("Token " + token, "UTF-8");
+        String form = "comic_id=" + URLEncoder.encode(uuid, "UTF-8")
+                + "&is_collect=" + (isCollect != 0 ? 1 : 0)
+                + "&authorization=" + auth;
+        return requestPostRaw(base, "/member/collect/comic", form, 2);
+    }
+
+    /** POST 单次请求（复用 applyHeaders 的域名协议匹配与错误处理） */
+    private JSONObject requestPostOnce(String baseUrl, String path, String form) throws Exception {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(baseUrl + path).openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(15000);
+            Host target = null;
+            for (Host h : BUILTIN_HOSTS) {
+                if (h.url.equals(baseUrl)) { target = h; break; }
+            }
+            applyHeaders(c, target != null ? target.platform : platform,
+                    target != null ? target.version : appVersion);
+            c.setRequestProperty("Content-Type",
+                    "application/x-www-form-urlencoded;charset=utf-8");
+            java.io.OutputStream os = c.getOutputStream();
+            os.write(form.getBytes("UTF-8"));
+            os.flush();
+            os.close();
+
+            int code = c.getResponseCode();
+            InputStream in = code == 200 ? c.getInputStream() : c.getErrorStream();
+            if (in == null) throw new ApiError("空响应");
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            String body = readAll(in);
+            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
+            if (code == 401) throw new ApiError("登录已失效，请重新登录");
+            if (code != 200) throw new ApiError("HTTP " + code);
+            if (body.trim().startsWith("<")) throw new ApiError("返回HTML(非API)");
+            JSONObject data;
+            try {
+                data = new JSONObject(body);
+            } catch (org.json.JSONException je) {
+                throw new ApiError("返回非JSON数据");
+            }
+            Object cd = data.opt("code");
+            if (cd != null && !"200".equals(String.valueOf(cd))) {
+                throw new ApiError("接口返回 code=" + cd);
+            }
+            Object results = data.opt("results");
+            return results instanceof JSONObject ? (JSONObject) results : data;
+        } catch (ApiError ae) {
+            throw ae;
+        } catch (java.net.SocketTimeoutException te) {
+            throw new ApiError("请求超时");
+        } catch (java.net.UnknownHostException ue) {
+            throw new ApiError("域名无法解析");
+        } catch (java.net.ConnectException ce) {
+            throw new ApiError("连接不可达");
+        } catch (java.io.IOException ioe) {
+            throw new ApiError("网络错误: " + ioe.getMessage());
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** POST 带重试与域名冷却（与 requestRaw 同策略） */
+    private JSONObject requestPostRaw(String baseUrl, String path, String form, int maxRetry)
+            throws Exception {
+        path = withRequestId(path);
+        if (EndpointPool.isCooling(baseUrl)) throw new ApiError("触发风控，暂停请求中");
+        Exception last = null;
+        for (int attempt = 0; attempt <= maxRetry; attempt++) {
+            if (attempt > 0) {
+                try { Thread.sleep(backoffMs(attempt - 1)); }
+                catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            }
+            rateLimit();
+            try {
+                JSONObject r = requestPostOnce(baseUrl, path, form);
+                FAIL_STREAK.set(0);
+                return r;
+            } catch (ApiError ae) {
+                last = ae;
+                if (ae.getMessage() != null && ae.getMessage().startsWith("风控")) {
+                    EndpointPool.markRiskControl(baseUrl);
+                    throw ae;
+                }
+                if (attempt >= maxRetry) throw ae;
+            } catch (Exception e) {
+                last = e;
+                if (attempt >= maxRetry) break;
+            }
+        }
+        if (last instanceof ApiError) throw (ApiError) last;
+        throw last instanceof Exception ? (Exception) last : new ApiError("请求失败");
+    }
+
     public List<Chapter> chaptersFast(String pathWord) throws Exception {
         List<Chapter> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -1638,29 +1863,65 @@ public class Api {
 
     /** 章节图片 URL（已按真实页序排序） */
     public List<String> chapterImages(String pathWord, String uuid) throws Exception {
-        JSONObject r = requestFast("/comic/" + pathWord + "/chapter2/" + uuid
-                + "?in_mainland=true");
+        final String imgPath = "/comic/" + pathWord + "/chapter2/" + uuid
+                + "?in_mainland=true";
+        JSONObject r = requestFast(imgPath);
+        List<String> ordered = parseChapterImages(r);
+
+        // 【v3.0 修复】图片列表为空 → 换下一个候选线路再试。
+        //   根因：默认 App 线路(api.copy2000.online / copy202601)的 chapter2
+        //   实测返回 results:null，而 Web API(platform=1) 域名能返回完整 contents。
+        //   旧循环用 tried>=3 且跳过 base，常常还没走到 Web 域名就耗尽；这里
+        //   放宽次数并把「登录态/签名头」按目标域名协议自动匹配（requestOnce 已做）。
+        if (ordered.isEmpty()) {
+            int tried = 0;
+            for (Host h : imageFallbackChain()) {
+                if (h.url.equals(base)) continue;
+                if (tried >= 8) break;              // 覆盖全部内置候选
+                tried++;
+                try {
+                    List<String> alt = parseChapterImages(requestRaw(h.url, imgPath, 1));
+                    if (!alt.isEmpty()) {
+                        android.util.Log.i("CopyManga",
+                                "images empty on " + base + " → got " + alt.size()
+                                        + " from " + h.url);
+                        rememberGoodHost(h.url);
+                        return alt;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return ordered;
+    }
+
+    /** 解析 chapter2 返回的图片列表并按页序排序（含画质替换） */
+    private List<String> parseChapterImages(JSONObject r) {
+        if (r == null) return new ArrayList<String>();
         JSONObject ch = r.optJSONObject("chapter");
         if (ch == null) ch = r;
         JSONArray contents = ch.optJSONArray("contents");
-        List<String> urls = new ArrayList<>();
-        List<Integer> idxs = new ArrayList<>();
+        List<String> urls = new ArrayList<String>();
+        List<Integer> idxs = new ArrayList<Integer>();
         if (contents != null) {
             for (int i = 0; i < contents.length(); i++) {
+                // 【v3.0】兼容 contents 元素为 URL 字符串或 {"url":...} 对象
+                String u = CopyApi.contentUrl(contents.opt(i));
                 JSONObject o = contents.optJSONObject(i);
-                if (o == null) { idxs.add(null); urls.add(""); continue; }
-                urls.add(o.optString("url", ""));
-                idxs.add(o.has("index") && !o.isNull("index") ? Integer.valueOf(o.optInt("index", -1)) : null);
+                urls.add(u);
+                idxs.add(o != null && o.has("index") && !o.isNull("index")
+                        ? Integer.valueOf(o.optInt("index", -1)) : null);
             }
         }
         List<String> ordered = orderImages(urls, idxs);
-        // 【v2.6】对齐 Venera loadEp：把原始图换成所选清晰度（c{N}x.webp），
+        // 【v3.0】对齐 Venera loadEp：画质替换统一走 CopyApi（同一正则）。
         //   在线阅读与下载共用同一套 URL，不再出现"下载高清、在线低清"的不一致。
-        if (Prefs.highQuality(ctx)) {
+        if (ctx != null && Prefs.highQuality(ctx)) {
+            String q = Prefs.imageQuality(ctx);
             for (int i = 0; i < ordered.size(); i++) {
                 String u = ordered.get(i);
                 if (u == null || u.isEmpty()) continue;
-                ordered.set(i, u.replaceAll("([./])c\\d+x\\.[a-zA-Z]+$", "$1c1500x.webp"));
+                ordered.set(i, CopyApi.qualityVariant(u, q));
             }
         }
         return ordered;

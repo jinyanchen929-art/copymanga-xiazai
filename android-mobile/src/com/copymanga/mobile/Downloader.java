@@ -60,6 +60,8 @@ public class Downloader {
         public volatile long nextRetryAt = 0;
         /** 是否是用户手动触发的重试（手动重试不受冷却限制，且重置计数） */
         public volatile boolean manualRetry = false;
+        /** 【v1.9】用户暂停标记：暂停后调度跳过，运行中的任务在检查点让出 */
+        public volatile boolean paused = false;
         public String key() { return pathWord + "|" + chapterUuid; }
     }
 
@@ -80,6 +82,44 @@ public class Downloader {
     /** 图片级线程池（独立，避免章节任务与图片任务互相等待造成死锁） */
     private ExecutorService imgPool;
     private int imgPoolSize = 0;
+
+    // ================================================================ 【v2.3】图片全局限流
+    /**
+     * 图片 CDN 请求此前完全绕过 Api.rateLimit()（那只管 API 接口），
+     * 6 路图片并发几乎同时打到 CDN → 突发请求触发 IP 级 210 风控。
+     * 这里给所有图片请求加一个全局最小间隔（跨章节任务共享），
+     * 与用户配置的"图片间隔"叠加取较大者。
+     */
+    private static final Object IMG_RATE_LOCK = new Object();
+    private static long lastImageRequestAt = 0;
+    /** 图片请求出厂保护间隔（毫秒）：即使图片间隔设为 0，也保证这个底线 */
+    private static final long IMG_MIN_GAP_MS = 90;
+
+    /**
+     * 图片请求全局节流：保证任意两次图片请求发起间隔 >= max(出厂底线, 用户图片间隔)。
+     * 在 URL.openConnection() 之前调用。等待时间很短（<= 间隔），
+     * 暂停由 fetchImage 读取循环里的 PausedException 精确处理。
+     */
+    private void throttleImageRequest(Task task) {
+        long gap = Math.max(IMG_MIN_GAP_MS, Prefs.imageIntervalMs(ctx));
+        synchronized (IMG_RATE_LOCK) {
+            long now = System.currentTimeMillis();
+            long wait = gap - (now - lastImageRequestAt);
+            if (wait > 0) {
+                // 让用户看到"限流等待"状态（仅在等待较久时显示，避免刷屏）
+                if (task != null && wait >= 100) {
+                    task.state = "图片限流 · " + wait + "ms";
+                    notifyProgressThrottled(task);
+                }
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            lastImageRequestAt = System.currentTimeMillis();
+        }
+    }
 
     private Downloader(Context c) {
         this.ctx = c.getApplicationContext();
@@ -128,9 +168,24 @@ public class Downloader {
         t.nextRetryAt = 0;
         t.manualRetry = false;
         queue.add(t);
+        saveQueue();          // 【v1.8】持久化队列，进程重启后可恢复续传
+        startServiceIfNeeded();   // 【v1.8】启动前台服务保活（用户在前台点击触发）
         notifyQueue();
         pump();
         return true;
+    }
+
+    /**
+     * 【v1.8】启动下载前台服务。
+     * 必须由 Activity 在前台交互（用户点击下载）中同步调用 enqueue → 此处启动，
+     * 满足 Android 12+ "禁止后台启动前台服务" 的约束。
+     */
+    public void startServiceIfNeeded() {
+        try {
+            DownloadService.start(ctx);
+        } catch (Throwable ignored) {
+            // 极端情况下（如系统限制）启动失败不影响下载本身的线程池执行
+        }
     }
 
     /**
@@ -156,6 +211,83 @@ public class Downloader {
         t.state = "等待中";
         notifyProgress(t);
         notifyQueue();
+        pump();
+    }
+
+    /**
+     * 【v1.9】暂停单个任务。
+     * - 未运行（等待中/重试中）：仅置 paused 标志并改状态，调度会自动跳过。
+     * - 正在运行：置 paused 标志，运行线程会在下一个检查点（每张图前）退出，
+     *   已写入的 .part / 图片会保留，恢复后从断点续传。
+     */
+    public void pauseTask(Task t) {
+        if (t == null || "已完成".equals(t.state) || "无内容".equals(t.state)) return;
+        t.paused = true;
+        t.state = "已暂停";
+        notifyProgress(t);
+        notifyQueue();
+    }
+
+    /** 【v1.9】恢复暂停的任务：清标记并重新调度 */
+    public void resumeTask(Task t) {
+        if (t == null || !t.paused) return;
+        t.paused = false;
+        t.state = "等待中";
+        t.error = "";
+        notifyProgress(t);
+        notifyQueue();
+        startServiceIfNeeded();   // 【v1.9】暂停期间服务已停止，恢复时重新拉起前台服务
+        pump();
+    }
+
+    /** 【v1.9】暂停全部未完成任务（含运行中的，在检查点生效） */
+    public void pauseAll() {
+        synchronized (queue) {
+            for (Task t : queue) {
+                if (t == null || "已完成".equals(t.state) || "无内容".equals(t.state)) continue;
+                t.paused = true;
+                t.state = "已暂停";
+            }
+        }
+        notifyQueue();
+    }
+
+    /**
+     * 【v2.3】清空整个下载队列：移除全部任务（含运行中的），并清除持久化记录。
+     * 运行中任务置 paused 标志，其读取循环/限流等待会在检查点中止；
+     * 已落盘的 .part/图片**不删除**（与"一键清空下载目录"是不同功能）。
+     * @return 被清空的任务数
+     */
+    public int clearQueue() {
+        int n;
+        synchronized (queue) {
+            n = queue.size();
+            for (Task t : queue) {
+                if (t != null) {
+                    t.paused = true;         // 中止运行中的下载
+                    t.state = "已取消";
+                }
+            }
+            queue.clear();
+        }
+        Prefs.putRaw(ctx, "dl_queue_v18", "[]");   // 清持久化，重启后不再恢复
+        notifyQueue();
+        return n;
+    }
+
+    /** 【v1.9】恢复全部暂停任务 */
+    public void resumeAll() {
+        synchronized (queue) {
+            for (Task t : queue) {
+                if (t != null && t.paused) {
+                    t.paused = false;
+                    t.state = "等待中";
+                    t.error = "";
+                }
+            }
+        }
+        notifyQueue();
+        startServiceIfNeeded();   // 【v1.9】恢复全部时重新拉起前台服务
         pump();
     }
 
@@ -198,6 +330,7 @@ public class Downloader {
     }
 
     private void notifyQueue() {
+        saveQueue();   // 【v1.8】队列状态变化即持久化（只写未完成项，代价极小）
         UI.post(new Runnable() {
             public void run() {
                 for (Listener l : new ArrayList<>(listeners)) l.onQueueChanged();
@@ -264,6 +397,9 @@ public class Downloader {
     // ---------------------------------------------------------------- 调度
 
     private synchronized ExecutorService pool() {
+        // 【v2.2】恢复并发下载：并发数由设置项决定（默认 3，范围 1-8）。
+        //   设为 1 即严格顺序执行（前一个完成才开始下一个）；
+        //   v2.1 固定单线程导致并发失效，这里改回可配置。
         int want = Math.max(1, Math.min(8, Prefs.concurrentDownloads(ctx)));
         if (chapterPool == null || poolSize != want) {
             if (chapterPool != null) chapterPool.shutdown();
@@ -311,6 +447,8 @@ public class Downloader {
         synchronized (queue) {
             for (Task t : queue) {
                 if (t.claimed) continue;
+                // 【v1.9】暂停的任务不调度
+                if (t.paused) continue;
                 if ("已完成".equals(t.state) || "出错".equals(t.state)
                         || "无内容".equals(t.state)) continue;
                 // 【v1.7】"重试耗尽"的任务不再自动调度，等待用户手动重试
@@ -333,8 +471,12 @@ public class Downloader {
                         try {
                             runTask(t);
                         } finally {
+                            // 【v2.1】任务完成后等待间隔再调度下一个（严格顺序生效点）：
+                            //   等待在章节工作线程内，不阻塞 UI；期间可暂停/移除任务取消。
                             t.claimed = false;
                             t.manualRetry = false;
+                            waitInterval(t, "任务完成",
+                                    Prefs.chapterIntervalSec(ctx) * 1000L);
                             pump();
                         }
                     }
@@ -358,6 +500,8 @@ public class Downloader {
     private void runTask(Task t) {
         int max = Math.max(0, t.maxRetry);
         for (int attempt = 0; ; attempt++) {
+            // 【v1.9】暂停检查：任务开始前若已暂停则直接让出（状态由 pauseTask 设置）
+            if (t.paused) return;
             boolean ok = false;
             try {
                 ok = runTaskOnce(t);
@@ -379,6 +523,15 @@ public class Downloader {
             }
             t.retryCount = attempt + 1;
             long delay = Prefs.retryDelayMs(ctx, t.retryCount);
+            // 【v2.3 防210】命中 IP 级风控：退避至少覆盖服务端建议的冷却时长，
+            //   避免冷却期内反复重试继续撞墙（这是 210 越 retry 越封的主因）。
+            if (Api.isRiskLimited()) {
+                int cool = Api.last210WaitSec();
+                if (cool > 0) {
+                    delay = Math.max(delay, (long) cool * 1000L + 2000L);
+                    t.error = "命中风控(210)，等待 " + cool + "s 后重试";
+                }
+            }
             t.nextRetryAt = System.currentTimeMillis() + delay;
             t.state = "重试中 " + t.retryCount + "/" + max;
             notifyProgress(t);
@@ -399,6 +552,39 @@ public class Downloader {
     }
 
     /**
+     * 【v2.2】下载间隔等待（毫秒精度，章节/图片各自配置）。
+     * - 等待期间更新 Task.state（秒级显示 Ns / 毫秒级显示 Nms），UI 实时可见；
+     * - 暂停 / 任务被移除 / 用户取消 → 立即返回 false 中止；
+     * - 返回 true 表示等待完成。
+     */
+    private boolean waitInterval(Task t, String phase, long waitMs) {
+        if (waitMs <= 0) return true;
+        String prevState = t.state;
+        long end = System.currentTimeMillis() + waitMs;
+        long lastUi = 0;
+        while (true) {
+            if (t.paused || !queue.contains(t)) return false;
+            long left = end - System.currentTimeMillis();
+            if (left <= 0) break;
+            // 每 200ms 刷新一次 UI，避免高频 post
+            if (System.currentTimeMillis() - lastUi >= 200) {
+                String label = left >= 1000 ? (left / 1000 + "s") : (left + "ms");
+                t.state = phase + " · 等待 " + label;
+                notifyProgress(t);
+                lastUi = System.currentTimeMillis();
+            }
+            try {
+                Thread.sleep(Math.min(100, left));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        t.state = prevState;
+        return true;
+    }
+
+    /**
      * 退避等待。返回 false 表示被外部打断（任务被移除或用户手动触发重试）。
      */
     private boolean sleepBackoff(Task t, long delayMs) {
@@ -406,6 +592,7 @@ public class Downloader {
         while (System.currentTimeMillis() < end) {
             if (!queue.contains(t)) return false;      // 任务已被删除
             if (t.manualRetry) return false;            // 用户手动重试 → 立即接管
+            if (t.paused) return false;                 // 【v1.9】暂停 → 放弃本次退避
             try {
                 Thread.sleep(200);
             } catch (InterruptedException ie) {
@@ -456,6 +643,10 @@ public class Downloader {
                     new java.util.concurrent.atomic.AtomicLong(urls.size() * 150000L);
 
             for (int i = 0; i < urls.size(); i++) {
+                // 【v1.9】暂停检查：运行中任务在提交下一张图前让出，
+                //   已进入 imgPool 的图会跑完，已落盘的 .part/图片保留供续传。
+                //   返回 true 表示"正常结束"（不触发失败重试），状态已由 pauseTask 设为已暂停。
+                if (t.paused) return true;
                 final int idx = i;
                 final String u0 = urls.get(i);
                 if (u0 == null || u0.isEmpty()) {
@@ -478,7 +669,9 @@ public class Downloader {
                                 //   即保留 c 前缀、改尺寸数字、扩展名转 webp。
                                 //   旧实现改成 h1500x 前缀，服务端并非该命名 → 高清图 404
                                 //   后静默回落到原图（低清），"高清"选项实际没生效。
-                                u = u.replaceAll("([./])c\\d+x\\.[a-zA-Z]+$", "$1c1500x.webp");
+                                // 【v2.8】画质数字改为可配置（800/1200/1500，默认 1500）
+                                String q = Prefs.imageQuality(ctx);
+                                u = u.replaceAll("([./])c\\d+x\\.[a-zA-Z]+$", "$1c" + q + "x.webp");
                             }
                             String ext = u.contains(".webp") ? ".webp" : ".jpg";
                             // 【v1.9】按总页数动态补零宽度，保证文件名天然按数字序排列
@@ -513,12 +706,21 @@ public class Downloader {
                                                 urls.size());
                                     }
                                 };
-                                ok = fetchImage(u, f, bp);
+                                ok = fetchImage(u, f, bp, t);
                                 if (!ok) {
                                     // 重试一次（断点续传会接着 .part 继续）
                                     // 重置单图计数基线，避免字节被重复累加
                                     written[0] = 0;
-                                    ok = fetchImage(u, f, bp);
+                                    ok = fetchImage(u, f, bp, t);
+                                }
+                                if (!ok) {
+                                    // 【v2.9】高清变体（c1500x.webp）在该线路 CDN 上可能不存在
+                                    //   → 回退到原始尺寸（c800x.jpg），避免"下载到 0 张图"
+                                    String fb = Api.degradeImageUrl(u);
+                                    if (fb != null) {
+                                        written[0] = 0;
+                                        ok = fetchImage(fb, f, bp, t);
+                                    }
                                 }
                             }
                             synchronized (lock) {
@@ -535,7 +737,10 @@ public class Downloader {
                     }
                 });
             }
-            for (Runnable r : futures) {
+            // 【v2.3 防210】图片间隔不再在这里逐张 sleep（会与全局限流双重等待），
+            //   统一交给 fetchImageOnce 里的 throttleImageRequest() 全局节流。
+            for (int fi = 0; fi < futures.size(); fi++) {
+                Runnable r = futures.get(fi);
                 try {
                     imagePool().execute(r);
                 } catch (Exception e) {
@@ -554,6 +759,10 @@ public class Downloader {
             long waitLimitMs = Math.max(120000L, (long) urls.size() * 60000L);
             boolean interrupted = false;
             while (true) {
+                // 【v2.0 关键修复】暂停时立即退出等待循环：
+                //   已提交的图会因 fetchImage 内的 PausedException 快速中止，
+                //   这里不再等待它们全部跑完，实现"暂停后立即停止"。
+                if (t.paused) return true;
                 int d;
                 synchronized (lock) {
                     d = t.done;
@@ -640,20 +849,46 @@ public class Downloader {
      *
      * 【v1.6】progress 回调会持续上报已写入字节数（用于平滑进度条）。
      */
-    private boolean fetchImage(String url, File out, ByteProgress progress) {
+    private boolean fetchImage(String url, File out, ByteProgress progress, Task task) {
+        // 【v3.0 修复】图片 CDN 请求头统一走 CopyApi（Venera 对齐）：
+        //  - 旧实现用 Camouflage.userAgent() 随机池，里面混有 Safari/Chrome UA；
+        //    venera-configs#232 已确认拷贝 CDN 禁用 Safari UA → 图片返回 200 但 0 字节，
+        //    下载器把空响应当成功落盘，最终整章"下载了却全是空图"。
+        //  - 现在轮换 CopyApi.imageHeaderSets()：COPY UA + copy20 Referer 优先，
+        //    保证与在线阅读(ImgLoader)、桌面端、Venera 完全一致。
+        String[][] headerSets = CopyApi.imageHeaderSets();
+        for (int attempt = 0; attempt < headerSets.length; attempt++) {
+            // 【v2.0】每套头开始前检查暂停：暂停后立即中止，不再发起新请求
+            if (task != null && task.paused) return false;
+            if (fetchImageOnce(url, out, progress, headerSets[attempt], task)) return true;
+            // 【v2.0】若是暂停导致的中止，保留 .part 供续传，且不再尝试下一套头
+            if (task != null && task.paused) return false;
+            // 【v2.3 防210】命中风控 → 立即停止同图的多套头重试（否则 3 倍请求加剧封禁）
+            if (Api.isRiskLimited()) return false;
+            // 空响应整轮作废：清空 .part，避免下一套头在残缺字节上续传
+            File p = new File(out.getAbsolutePath() + ".part");
+            if (p.exists()) p.delete();
+            Camouflage.jitterDelay(0);
+        }
+        return false;
+    }
+
+    /** 用单套请求头下载一张图（含断点续传），成功返回 true */
+    private boolean fetchImageOnce(String url, File out, ByteProgress progress, String[] hs,
+                                   final Task task) {
         HttpURLConnection c = null;
         File part = new File(out.getAbsolutePath() + ".part");
         try {
             long have = part.exists() ? part.length() : 0L;
-            // 【v1.7 伪装】随机 UA / Referer / Accept + 请求前微小抖动，
-            // 避免所有图片请求特征完全一致而被识别为批量客户端。
             Camouflage.jitterDelay(0);
+            // 【v2.3 防210】图片 CDN 全局限流（此前只有 API 请求有限流，图片完全裸奔）
+            throttleImageRequest(task);
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(12000);
             c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", Camouflage.userAgent());
-            c.setRequestProperty("Referer", Camouflage.referer());
-            c.setRequestProperty("Accept", Camouflage.acceptImage());
+            c.setRequestProperty("User-Agent", hs[0]);
+            c.setRequestProperty("Referer", hs[1]);
+            c.setRequestProperty("Accept", hs[2]);
             c.setRequestProperty("Accept-Language", Camouflage.acceptLanguage());
             if (Camouflage.randomNoKeepAlive()) {
                 c.setRequestProperty("Connection", "close");
@@ -664,6 +899,12 @@ public class Downloader {
                 c.setRequestProperty("Range", "bytes=" + have + "-");
             }
             int code = c.getResponseCode();
+            if (code == 210) {
+                // 【v2.3 防210】图片 CDN 也返回 210（IP 级风控）→ 标记全局状态，
+                //   让 fetchImage 停止同图的多套头重试，避免请求风暴加剧封禁。
+                Api.mark210();
+                return false;
+            }
             if (code == 416) {           // 已经完整
                 part.delete();
                 return out.exists() && out.length() > 0;
@@ -684,13 +925,22 @@ public class Downloader {
             InputStream in = c.getInputStream();
             byte[] buf = new byte[32768];
             int n;
-            while ((n = in.read(buf)) > 0) {
-                raf.write(buf, 0, n);
-                have += n;
-                if (progress != null) progress.onBytes(have, 0);
+            try {
+                while ((n = in.read(buf)) > 0) {
+                    // 【v2.0 关键修复】暂停后立即停止读取：每读一块检查一次，
+                    //   已写入的字节留在 .part 里，恢复后从断点续传。
+                    if (task != null && task.paused) {
+                        throw new PausedException();
+                    }
+                    raf.write(buf, 0, n);
+                    have += n;
+                    if (progress != null) progress.onBytes(have, 0);
+                }
+            } finally {
+                // 无论正常完成还是暂停中止，都要关闭资源（.part 保留，不删除）
+                try { raf.close(); } catch (Exception ignored) {}
+                try { in.close(); } catch (Exception ignored) {}
             }
-            raf.close();
-            in.close();
 
             if (part.length() <= 0) {
                 part.delete();
@@ -698,10 +948,92 @@ public class Downloader {
             }
             if (out.exists()) out.delete();
             return part.renameTo(out);
+        } catch (PausedException pe) {
+            // 【v2.0】暂停中止：.part 已保留，返回 false 让外层停止本图下载
+            return false;
         } catch (Exception e) {
             return false;
         } finally {
             if (c != null) c.disconnect();
+        }
+    }
+
+    /** 【v2.0】暂停中止信号（轻量异常，仅用于控制流，不打印堆栈） */
+    private static class PausedException extends RuntimeException {
+        PausedException() { super(null, null, false, false); }
+    }
+
+    // ---------------------------------------------------------------- 【v1.8】队列持久化
+
+    /**
+     * 把当前未完成任务写入本地 JSON，供进程被回收后恢复。
+     * 只持久化"未完成"的任务（等待中 / 下载中 / 等待重试等）；
+     * 已完成/无内容/出错的不写入（避免重启后自动重下已完成的）。
+     */
+    public void saveQueue() {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            synchronized (queue) {
+                for (Task t : queue) {
+                    if (t == null || t.pathWord == null || t.pathWord.isEmpty()
+                            || t.chapterUuid == null || t.chapterUuid.isEmpty()) continue;
+                    if ("已完成".equals(t.state) || "无内容".equals(t.state)) continue;
+                    if ("出错".equals(t.state) || "重试耗尽".equals(t.state)) continue;
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("comicName", t.comicName == null ? "" : t.comicName);
+                    o.put("pathWord", t.pathWord);
+                    o.put("chapterUuid", t.chapterUuid);
+                    o.put("chapterName", t.chapterName == null ? "" : t.chapterName);
+                    // 【v1.9】保留暂停状态：退出前暂停的任务重启后仍是暂停，不自动开下
+                    o.put("paused", t.paused);
+                    arr.put(o);
+                }
+            }
+            Prefs.putRaw(ctx, "dl_queue_v18", arr.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 进程重启后恢复未完成任务队列（幂等：已存在的 key 不重复入队）。
+     * 由 DownloadService.onStartCommand 调用；恢复后自动 pump 续传（复用 .part）。
+     */
+    public static void restoreQueue(Context c) {
+        if (c == null) return;
+        Downloader d = get(c);
+        String raw = Prefs.raw(c, "dl_queue_v18", "");
+        if (raw == null || raw.isEmpty() || "[]".equals(raw)) return;
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                Task t = new Task();
+                t.comicName = o.optString("comicName", "");
+                t.pathWord = o.optString("pathWord", "");
+                t.chapterUuid = o.optString("chapterUuid", "");
+                t.chapterName = o.optString("chapterName", "");
+                if (t.pathWord.isEmpty() || t.chapterUuid.isEmpty()) continue;
+                // 幂等：已存在同 key 的未完成任务则跳过
+                boolean dup = false;
+                synchronized (d.queue) {
+                    for (Task q : d.queue) {
+                        if (q.key().equals(t.key()) && !"已完成".equals(q.state)) { dup = true; break; }
+                    }
+                }
+                if (!dup) {
+                    t.maxRetry = Prefs.maxRetries(c);
+                    // 【v1.9】恢复暂停状态：重启后保持暂停，等待用户主动恢复
+                    t.paused = o.optBoolean("paused", false);
+                    if (t.paused) t.state = "已暂停";
+                    d.queue.add(t);
+                }
+            }
+            // 恢复完清空持久化，避免下次重复；实际保存由后续 saveQueue 重新写入
+            Prefs.putRaw(c, "dl_queue_v18", "[]");
+            d.notifyQueue();
+            d.pump();
+        } catch (Exception ignored) {
         }
     }
 

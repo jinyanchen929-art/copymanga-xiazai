@@ -28,6 +28,27 @@ public class Prefs {
         sp(c).edit().putString("host_name", name).putString("host_url", url).apply();
     }
 
+    /**
+     * 【v2.9】一次性迁移：v2.8 把"拷贝漫画·海外/国内"插到了内置列表最前，
+     * 导致默认线路从 api.copy4000.com 变成了 api.copy202601.com。
+     * 该线路实测章节 total:0、图片 CDN 不可用 → 老用户升级后表现为"图片全白"。
+     *
+     * 这里把已存储的这两个值重置回可用的默认线路（一次性，不会再覆盖用户后续选择）。
+     */
+    public static void migrateOnce(Context c) {
+        if (sp(c).getBoolean("migrated_v29", false)) return;
+        String n = hostName(c);
+        if ("拷贝漫画·海外".equals(n) || "拷贝漫画·国内".equals(n)) {
+            // 默认线路必须是实际可用的入口
+            for (Api.Host h : Api.BUILTIN_HOSTS) {
+                if (!h.builtin || h.platform.equals("3")) continue;  // 只挑 Web API 里第一个
+                setHost(c, h.name, h.url);
+                break;
+            }
+        }
+        sp(c).edit().putBoolean("migrated_v29", true).apply();
+    }
+
     /** 全部可选域名：内置 + 自定义 */
     public static List<Api.Host> allHosts(Context c) {
         List<Api.Host> list = new ArrayList<>();
@@ -162,15 +183,73 @@ public class Prefs {
                 .apply();
     }
 
+    // ---------- 【v2.8】源自动更新（index.json / copy_manga.js） ----------
+    public static String sourceVersion(Context c) {
+        return sp(c).getString("src_version", "");
+    }
+
+    public static void setSourceVersion(Context c, String v) {
+        sp(c).edit().putString("src_version", v == null ? "" : v).apply();
+    }
+
+    public static long sourceUpdatedAt(Context c) {
+        return sp(c).getLong("src_updated_at", 0);
+    }
+
+    public static void setSourceUpdatedAt(Context c, long t) {
+        sp(c).edit().putLong("src_updated_at", t).apply();
+    }
+
+    /** 源自动更新解析出的默认 API 域名（空 = 未获取过） */
+    public static String autoApiHost(Context c) {
+        return sp(c).getString("src_api_host", "");
+    }
+
+    public static void setAutoApiHost(Context c, String h) {
+        sp(c).edit().putString("src_api_host", h == null ? "" : h).apply();
+    }
+
+    /** 源自动更新解析出的默认线路（0=海外 / 1=国内） */
+    public static String autoRegion(Context c) {
+        return sp(c).getString("src_region", "");
+    }
+
+    public static void setAutoRegion(Context c, String r) {
+        sp(c).edit().putString("src_region", r == null ? "" : r).apply();
+    }
+
+    /** 画质：Venera 的 defaultImageQuality（"800"/"1200"/"1500"） */
+    public static String imageQuality(Context c) {
+        return sp(c).getString("img_quality", "1500");
+    }
+
+    public static void setImageQuality(Context c, String q) {
+        sp(c).edit().putString("img_quality", q == null ? "1500" : q).apply();
+    }
+
+    /**
+     * 【v2.8】线路覆盖：空 = 跟随当前入口的 region；"0"=强制海外；"1"=强制国内。
+     * 单列一个开关比在域名列表里找两个同名 URL 的条目直观得多。
+     */
+    public static String regionOverride(Context c) {
+        return sp(c).getString("region_override", "");
+    }
+
+    public static void setRegionOverride(Context c, String r) {
+        sp(c).edit().putString("region_override", r == null ? "" : r).apply();
+    }
+
     // ---------- API 实例 ----------
     public static Api getApi(Context c) {
         String url = hostUrl(c);
         String platform = "1";
         String version = "2025.08.15";
+        String region = "0";
         for (Api.Host h : allHosts(c)) {
             if (h.name.equals(hostName(c)) && h.url.equals(url)) {
                 platform = h.platform;
                 version = h.version;
+                region = h.region;
                 break;
             }
         }
@@ -179,37 +258,109 @@ public class Prefs {
         a.ctx = c.getApplicationContext();
         // 【v2.7】把登录 Token 注入实例，否则登录了请求也不会带授权
         a.token = token(c);
+        // 【v2.8】线路：优先用该入口自己的 region；用户没选特定入口时用源自动更新的默认值
+        a.region = region != null ? region : "0";
+        // 用户显式切换的线路覆盖（海外/国内）
+        String ov = regionOverride(c);
+        if (!ov.isEmpty()) a.region = ov;
         return a;
     }
 
-    // ---------- 阅读进度 ----------
-    /** 保存：漫画|章节 → 页码（从 0 开始） */
+    // ---------- 阅读进度（v1.8：source 区分在线/本地，双写 + 旧 key 兜底） ----------
+    public static final String SRC_LOCAL = "local";
+    public static final String SRC_ONLINE = "online";
+
+    /** 新 key 分隔符转义：漫画名/章节名本身含 '|' 时避免歧义 */
+    private static String safeKey(String s) {
+        return s == null ? "" : s.replace("|", "_");
+    }
+
+    /** 新 key：pg:{comic}|{chapter}[|{source}] */
+    private static String progressKey(String comic, String chapter, String source) {
+        String base = safeKey(comic) + "|" + safeKey(chapter);
+        return (source == null || source.isEmpty()) ? base : base + "|" + safeKey(source);
+    }
+
+    /** 旧 key（保留不删，供升级后兜底读取老进度） */
+    private static String oldProgressKey(String comic, String chapter) {
+        return (comic == null ? "" : comic) + "|" + (chapter == null ? "" : chapter);
+    }
+
+    private static String lastKey(String comic, String source) {
+        return (source == null || source.isEmpty())
+                ? safeKey(comic) : safeKey(comic) + "|" + safeKey(source);
+    }
+
+    /** 保存：漫画|章节[|source] → 页码（新 key 为主，旧 key 同步写以保持老版本可读） */
     public static void saveProgress(Context c, String comic, String chapter, int page, int total) {
-        sp(c).edit()
-                .putInt("pg:" + comic + "|" + chapter, page)
-                .putInt("pt:" + comic + "|" + chapter, total)
-                .putString("last:" + comic, chapter)
-                .apply();
+        saveProgress(c, comic, chapter, page, total, SRC_LOCAL);
+    }
+
+    public static void saveProgress(Context c, String comic, String chapter, int page, int total,
+                                    String source) {
+        String newPg = "pg:" + progressKey(comic, chapter, source);
+        String newPt = "pt:" + progressKey(comic, chapter, source);
+        String oldPg = "pg:" + oldProgressKey(comic, chapter);
+        String oldPt = "pt:" + oldProgressKey(comic, chapter);
+        String newLast = "last:" + lastKey(comic, source);
+        String oldLast = "last:" + (comic == null ? "" : comic);
+        SharedPreferences.Editor e = sp(c).edit();
+        e.putInt(newPg, page).putInt(newPt, total).putString(newLast, chapter);
+        e.putInt(oldPg, page).putInt(oldPt, total).putString(oldLast, chapter);
+        e.apply();
     }
 
     public static int progressPage(Context c, String comic, String chapter) {
-        return sp(c).getInt("pg:" + comic + "|" + chapter, 0);
+        return progressPage(c, comic, chapter, SRC_LOCAL);
+    }
+
+    public static int progressPage(Context c, String comic, String chapter, String source) {
+        SharedPreferences s = sp(c);
+        int v = s.getInt("pg:" + progressKey(comic, chapter, source), -1);
+        if (v < 0) v = s.getInt("pg:" + oldProgressKey(comic, chapter), 0);
+        return v;
     }
 
     public static int progressTotal(Context c, String comic, String chapter) {
-        return sp(c).getInt("pt:" + comic + "|" + chapter, 0);
+        return progressTotal(c, comic, chapter, SRC_LOCAL);
     }
 
-    /** 最近阅读的章节名（无则空串） */
+    public static int progressTotal(Context c, String comic, String chapter, String source) {
+        SharedPreferences s = sp(c);
+        int v = s.getInt("pt:" + progressKey(comic, chapter, source), -1);
+        if (v < 0) v = s.getInt("pt:" + oldProgressKey(comic, chapter), 0);
+        return v;
+    }
+
+    /** 最近阅读的章节名（新 key 优先，旧 key 兜底；无则空串） */
     public static String lastChapter(Context c, String comic) {
-        return sp(c).getString("last:" + comic, "");
+        return lastChapter(c, comic, SRC_LOCAL);
+    }
+
+    public static String lastChapter(Context c, String comic, String source) {
+        SharedPreferences s = sp(c);
+        String v = s.getString("last:" + lastKey(comic, source), "");
+        if (v == null || v.isEmpty()) v = s.getString("last:" + (comic == null ? "" : comic), "");
+        return v == null ? "" : v;
     }
 
     /** 章节是否已读（进度到达末页） */
     public static boolean chapterFinished(Context c, String comic, String chapter) {
-        int total = progressTotal(c, comic, chapter);
-        return total > 0 && progressPage(c, comic, chapter) >= total - 1;
+        return chapterFinished(c, comic, chapter, SRC_LOCAL);
     }
+
+    public static boolean chapterFinished(Context c, String comic, String chapter, String source) {
+        int total = progressTotal(c, comic, chapter, source);
+        return total > 0 && progressPage(c, comic, chapter, source) >= total - 1;
+    }
+
+    /** 【v1.8】在线收藏缓存 key（按账号隔离） */
+    public static String onlineFavsKey(String account) {
+        return "online_favs:" + (account == null ? "" : account);
+    }
+
+    /** 【v1.8】下载队列持久化 key */
+    public static final String DOWNLOAD_QUEUE_KEY = "dl_queue";
 
     // ---------- 阅读模式（全局配置，两端通用） ----------
     /** 阅读模式：0=左右翻页  1=上下滚动 */
@@ -291,6 +442,29 @@ public class Prefs {
         sp(c).edit().putBoolean("dl_endpoint_rot", v).apply();
     }
 
+    // ---------- 【v2.2】下载间隔：章节(秒) 与 图片(毫秒) 分开设置 ----------
+    /**
+     * 章节间隔（秒）：每完成一个章节任务后等待。
+     * 兼容 v2.1 旧 key "dl_interval_sec" 作为默认值，升级后不丢失用户设置。
+     */
+    public static int chapterIntervalSec(Context c) {
+        return sp(c).getInt("dl_chapter_interval_sec",
+                sp(c).getInt("dl_interval_sec", 0));
+    }
+
+    public static void setChapterIntervalSec(Context c, int sec) {
+        sp(c).edit().putInt("dl_chapter_interval_sec", Math.max(0, Math.min(60, sec))).apply();
+    }
+
+    /** 图片间隔（毫秒）：每张图片下载请求之间的等待（0=不等待） */
+    public static int imageIntervalMs(Context c) {
+        return sp(c).getInt("dl_image_interval_ms", 0);
+    }
+
+    public static void setImageIntervalMs(Context c, int ms) {
+        sp(c).edit().putInt("dl_image_interval_ms", Math.max(0, Math.min(10000, ms))).apply();
+    }
+
     // ---------- 原始 KV（供 LocalStore 使用） ----------
     public static String raw(Context c, String key, String def) {
         return sp(c).getString(key, def);
@@ -307,5 +481,25 @@ public class Prefs {
 
     public static void setRankHost(Context c, int idx) {
         sp(c).edit().putInt("rank_host", idx).apply();
+    }
+
+    // ---------- 【v3.1】漫画源设置（对齐 Venera 设置项） ----------
+
+    /** 收藏排序方式：0=更新时间 / 1=阅读时间 / 2=名称 */
+    public static int favoriteSort(Context c) {
+        return sp(c).getInt("favorite_sort", 0);
+    }
+
+    public static void setFavoriteSort(Context c, int v) {
+        sp(c).edit().putInt("favorite_sort", v).apply();
+    }
+
+    /** 搜索方式：false=基础API / true=网页API */
+    public static boolean webSearch(Context c) {
+        return sp(c).getBoolean("web_search", false);
+    }
+
+    public static void setWebSearch(Context c, boolean v) {
+        sp(c).edit().putBoolean("web_search", v).apply();
     }
 }
