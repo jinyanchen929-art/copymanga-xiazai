@@ -426,10 +426,17 @@ public class MainActivity extends Activity implements Downloader.Listener {
             lv.setOnScrollListener(new AbsListView.OnScrollListener() {
                 public void onScrollStateChanged(AbsListView v, int s) { }
                 public void onScroll(AbsListView v, int first, int visible, int total) {
-                    if (discNoMore[idx]) return;
-                    if (visible + first >= total - 2 && !discLoading[idx]
-                            && discAdapters[idx] != null && discAdapters[idx].getCount() > 0)
-                        loadDisc(idx, false);
+                    // 【v2.1】分页加载必须加边界与异常兜底：
+                    // 滑到底部时 total 含 footer，且数据可能正在异步重建。
+                    try {
+                        if (idx < 0 || idx >= discNoMore.length) return;
+                        if (discNoMore[idx]) return;
+                        if (total <= 0 || visible <= 0) return;
+                        if (visible + first >= total - 2 && !discLoading[idx]
+                                && discAdapters[idx] != null && discAdapters[idx].getCount() > 0)
+                            loadDisc(idx, false);
+                    } catch (Exception ignored) {
+                    }
                 }
             });
             discStack.addView(lv, new LinearLayout.LayoutParams(
@@ -744,12 +751,15 @@ public class MainActivity extends Activity implements Downloader.Listener {
         searchList.setOnScrollListener(new AbsListView.OnScrollListener() {
             public void onScrollStateChanged(AbsListView v, int s) { }
             public void onScroll(AbsListView v, int first, int visible, int total) {
-                // 已有结果且还有更多时才加载下一页；
-                // 否则空结果时会陷入"加载→空→再加载"的死循环（会疯狂打接口）
-                if (searchAdapter.getCount() == 0) return;
-                if (searchNoMore) return;
-                if (visible + first >= total - 2 && !searchLoading && !searchWord.isEmpty())
-                    doSearch(false);
+                // 【v2.1】异常兜底
+                try {
+                    if (searchAdapter.getCount() == 0) return;
+                    if (searchNoMore) return;
+                    if (total <= 0 || visible <= 0) return;
+                    if (visible + first >= total - 2 && !searchLoading && !searchWord.isEmpty())
+                        doSearch(false);
+                } catch (Exception ignored) {
+                }
             }
         });
         page.addView(searchList, new LinearLayout.LayoutParams(
@@ -1158,10 +1168,15 @@ public class MainActivity extends Activity implements Downloader.Listener {
         browseList.setOnScrollListener(new AbsListView.OnScrollListener() {
             public void onScrollStateChanged(AbsListView v, int s) { }
             public void onScroll(AbsListView v, int first, int visible, int total) {
-                if (browseNoMore) return;
-                if (visible + first >= total - 2 && !browseLoading
-                        && browseAdapter != null && browseAdapter.getCount() > 0) {
-                    loadBrowse(false);
+                // 【v2.1】异常兜底 + 边界
+                try {
+                    if (browseNoMore) return;
+                    if (total <= 0 || visible <= 0) return;
+                    if (visible + first >= total - 2 && !browseLoading
+                            && browseAdapter != null && browseAdapter.getCount() > 0) {
+                        loadBrowse(false);
+                    }
+                } catch (Exception ignored) {
                 }
             }
         });

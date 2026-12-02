@@ -153,8 +153,13 @@ public class LocalDetailActivity extends Activity {
         expandFoot.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 expanded = !expanded;
+                // 【v2.1】必须先按新的可见数量重建行模型，
+                // 否则 rows 仍是折叠时的 10 行 → 展开后只看到顶部部分内容
+                rebuildRows();
                 adapter.notifyDataSetChanged();
                 updateExpandFoot();
+                // 展开后滚回顶部，避免停留在旧的中间位置看不到新增内容
+                if (expanded) list.setSelection(0);
             }
         });
 
@@ -665,6 +670,18 @@ public class LocalDetailActivity extends Activity {
 
         public int getCount() { return rows.size(); }
 
+        // 【v2.1】两种行（分组标题 / 章节胶囊）必须声明不同类型，
+        // 否则 ListView 回收时会把标题行的 View 复用给胶囊行（或反之），
+        // 导致部分章节"消失"、标题空白、内容错位。
+        @Override
+        public int getViewTypeCount() { return 2; }
+
+        @Override
+        public int getItemViewType(int position) {
+            if (position < 0 || position >= rows.size()) return 1;
+            return rows.get(position).type == 0 ? 0 : 1;
+        }
+
         public Object getItem(int i) { return rows.get(i); }
         public long getItemId(int i) { return i; }
 
@@ -677,6 +694,8 @@ public class LocalDetailActivity extends Activity {
         /** 分组标题行 */
         private View buildGroupRow(LocalRow rm, View cv) {
             LinearLayout box = (LinearLayout) cv;
+            // 【v2.1】兜底：若复用到的 View 不是分组标题行（无 gt 标记），重建
+            if (box != null && box.findViewWithTag("gt") == null) box = null;
             if (box == null) {
                 box = Ui.vertical(LocalDetailActivity.this);
                 box.setBackgroundColor(Ui.BG);

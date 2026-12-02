@@ -26,8 +26,11 @@ public class ComicAdapter extends BaseAdapter {
     public ComicAdapter(Context c) { this.ctx = c; }
 
     public void setData(List<Api.Comic> d, boolean append) {
+        // 【v2.1】先复制到临时列表再赋值，避免 getView 并发遍历时 ConcurrentModificationException
+        List<Api.Comic> copy = new ArrayList<>();
+        if (d != null) copy.addAll(d);
         if (!append) items.clear();
-        if (d != null) items.addAll(d);
+        items.addAll(copy);
         notifyDataSetChanged();
     }
 
@@ -43,6 +46,17 @@ public class ComicAdapter extends BaseAdapter {
     }
 
     public View getView(int pos, View convert, ViewGroup parent) {
+        // 【v2.1】滑到底部触发分页加载时，setData 会清空并重建 items，
+        // ListView 可能仍用旧 pos 调 getView → 越界崩溃。必须做边界防护。
+        if (pos < 0 || pos >= items.size()) {
+            // 返回一个占位空行，绝不能在此处访问 items.get(pos)
+            if (convert != null) return convert;
+            LinearLayout empty = Ui.horizontal(ctx);
+            empty.setLayoutParams(new android.widget.AbsListView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(ctx, 100)));
+            empty.setBackgroundColor(Ui.CARD);
+            return empty;
+        }
         LinearLayout row;
         Holder h;
         if (convert == null) {
@@ -99,6 +113,10 @@ public class ComicAdapter extends BaseAdapter {
             convert = row;
         } else {
             h = (Holder) convert.getTag();
+            // 【v2.1】tag 可能被复用/破坏，兜底重建，避免 h.title 空指针
+            if (h == null || h.title == null || h.cover == null) {
+                return getView(pos, null, parent);
+            }
         }
         Api.Comic c = items.get(pos);
         h.title.setText(c.name);

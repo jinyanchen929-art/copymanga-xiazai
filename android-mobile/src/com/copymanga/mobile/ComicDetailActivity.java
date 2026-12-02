@@ -749,6 +749,17 @@ public class ComicDetailActivity extends Activity {
 
         public int getCount() { return rows.size(); }
 
+        // 【v2.1】两种行必须声明不同类型，避免 ListView 回收时
+        // 分组标题行与胶囊行互相复用导致章节缺失/错位。
+        @Override
+        public int getViewTypeCount() { return 2; }
+
+        @Override
+        public int getItemViewType(int position) {
+            if (position < 0 || position >= rows.size()) return 1;
+            return rows.get(position).type == ROW_GROUP ? 0 : 1;
+        }
+
         public Object getItem(int row) { return rows.get(row); }
         public long getItemId(int row) { return row; }
 
@@ -763,6 +774,8 @@ public class ComicDetailActivity extends Activity {
         /** 分组标题行 */
         private View buildGroupRow(Row rm, View cv) {
             LinearLayout box = (LinearLayout) cv;
+            // 【v2.1】兜底：复用到的 View 若不是标题行则重建
+            if (box != null && box.findViewWithTag("gt") == null) box = null;
             TextView tv;
             if (box == null) {
                 box = Ui.vertical(ComicDetailActivity.this);
