@@ -473,8 +473,12 @@ public class Downloader {
                         try {
                             String u = u0;
                             if (Prefs.highQuality(ctx)) {
-                                u = u.replaceAll("\\.c\\d+x\\.", ".h1500x.")
-                                        .replaceAll("\\.h\\d+x\\.", ".h1500x.");
+                                // 【v2.6】对齐 Venera（copy_manga.js 1.4.3）的画质替换：
+                                //   官方正则 ([./])c\d+x\.[a-zA-Z]+$ → $1c{quality}x.webp
+                                //   即保留 c 前缀、改尺寸数字、扩展名转 webp。
+                                //   旧实现改成 h1500x 前缀，服务端并非该命名 → 高清图 404
+                                //   后静默回落到原图（低清），"高清"选项实际没生效。
+                                u = u.replaceAll("([./])c\\d+x\\.[a-zA-Z]+$", "$1c1500x.webp");
                             }
                             String ext = u.contains(".webp") ? ".webp" : ".jpg";
                             // 【v1.9】按总页数动态补零宽度，保证文件名天然按数字序排列

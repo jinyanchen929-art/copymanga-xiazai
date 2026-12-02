@@ -367,6 +367,23 @@ public class ComicDetailActivity extends Activity {
      */
     private void showRiskTip() {
         cancelRiskRetry();
+
+        // 【v2.6】210 是多义的：若是「作品已下架/已合并」，重试毫无意义，
+        //   直接告诉用户原因（Venera 也只对频率型 210 做重试）。
+        if (Api.is210OffShelf()) {
+            statusLine.setTextColor(0xFFE8A33D);
+            statusLine.setText("该作品已下架或已合并 · 请用作品名搜索其他版本");
+            statusLine.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    statusLine.setOnClickListener(null);
+                    statusLine.setTextColor(0xFF6B7280);
+                    statusLine.setText("重新加载中…");
+                    loadChapters();
+                }
+            });
+            return;
+        }
+
         // 自动重试 3 次后不再打扰，只保留手动重试
         if (riskRetryStep >= 3) {
             statusLine.setTextColor(0xFFE8A33D);

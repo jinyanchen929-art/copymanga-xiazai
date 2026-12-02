@@ -127,6 +127,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
         // 【v1.7】把设置里的开关同步到全局伪装 / 地址变换状态
         Camouflage.setEnabled(Prefs.camouflage(this));
         EndpointPool.setEnabled(Prefs.endpointRotation(this));
+        // 【v2.6】对齐 Venera init()：启动时向官方线路下发接口查询推荐域名，
+        //   后台线程执行，不阻塞首屏；结果会自动排进地址回退链最前。
+        new Thread(new Runnable() {
+            public void run() { Api.refreshRecommendedHosts(); }
+        }, "host-dispatch").start();
         buildRoot();
         switchTab(0);
     }
@@ -1943,7 +1948,7 @@ public class MainActivity extends Activity implements Downloader.Listener {
         LinearLayout row2 = Ui.horizontal(this);
         row2.setGravity(Gravity.CENTER_VERTICAL);
         row2.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        row2.addView(Ui.text(this, "高清画质（h1500x）", 14, Ui.TEXT, false),
+        row2.addView(Ui.text(this, "高清画质（c1500x.webp）", 14, Ui.TEXT, false),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch sw = new Switch(this);
         sw.setChecked(Prefs.highQuality(this));

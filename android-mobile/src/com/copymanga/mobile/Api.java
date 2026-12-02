@@ -150,6 +150,80 @@ public class Api {
         return LAST_210_AT == 0 ? 0 : (System.currentTimeMillis() - LAST_210_AT) / 1000;
     }
 
+    // ---------------- 【v2.6】210 多义解析 ----------------
+    /** 最近一次 210 的服务端原文 */
+    private static volatile String LAST_210_MESSAGE = "";
+    /** 最近一次 210 建议等待秒数（-1 = 非频率限制） */
+    private static volatile int LAST_210_WAIT_SEC = -1;
+
+    public static String last210Message() { return LAST_210_MESSAGE; }
+    public static int last210WaitSec() { return LAST_210_WAIT_SEC; }
+
+    /** 最近一次 210 是否为「作品已下架/合并」（这类重试无用） */
+    public static boolean is210OffShelf() {
+        String m = LAST_210_MESSAGE;
+        return m.contains("下架") || m.contains("合并") || m.contains("合併");
+    }
+
+    /** 从 210 响应体读 message 字段 */
+    private static String extract210Message(String body) {
+        if (body == null || body.isEmpty()) return "";
+        try {
+            JSONObject j = new JSONObject(body);
+            String m = j.optString("message", "");
+            if (m.isEmpty()) {
+                Object d = j.opt("results");
+                if (d instanceof JSONObject) m = ((JSONObject) d).optString("detail", "");
+            }
+            return m;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 解析「Expected available in N seconds」中的 N（-1 表示不是频率限制） */
+    private static int parse210WaitSec(String body) {
+        if (body == null || body.isEmpty()) return -1;
+        int i = body.indexOf("Expected available in");
+        if (i < 0) return -1;
+        String sub = body.substring(i, Math.min(body.length(), i + 80));
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < sub.length(); k++) {
+            char ch = sub.charAt(k);
+            if (ch >= '0' && ch <= '9') sb.append(ch);
+            else if (sb.length() > 0) break;
+        }
+        if (sb.length() == 0) return -1;
+        try {
+            int v = Integer.parseInt(sb.toString());
+            return v > 0 && v < 7200 ? v : -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** 读取错误响应体（210/4xx 的 body 在 errorStream，且可能 gzip） */
+    private static String readErrorBody(HttpURLConnection c) {
+        if (c == null) return "";
+        try {
+            InputStream in = c.getErrorStream();
+            if (in == null) return "";
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            return readAllStatic(in);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String readAllStatic(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
     /** 熔断冷却：连续失败达阈值后，暂停一段时间再试 */
     private static final java.util.concurrent.atomic.AtomicLong BREAK_UNTIL =
             new java.util.concurrent.atomic.AtomicLong(0);
@@ -196,8 +270,20 @@ public class Api {
     private List<Host> fallbackChain() {
         List<Host> chain = new ArrayList<>();
         chain.add(new Host(hostName, base, true));
+        // 【v2.6】官方线路下发接口推荐的域名排在内置列表之前
+        for (String h : recommendedHosts()) {
+            String u = "https://" + h + "/api/v3";
+            boolean dup = false;
+            for (Host x : chain) { if (x.url.equals(u)) { dup = true; break; } }
+            if (dup) continue;
+            Host bi = findBuiltin(h);
+            chain.add(bi != null ? bi : new Host(h, u, false));
+        }
         for (Host h : BUILTIN_HOSTS) {
-            if (!h.url.equals(base)) chain.add(h);
+            if (h.url.equals(base)) continue;
+            boolean dup = false;
+            for (Host x : chain) { if (x.url.equals(h.url)) { dup = true; break; } }
+            if (!dup) chain.add(h);
         }
         // 注意：构建用 -source 8 且 bootclasspath 为 android.jar，
         //      android.jar 不含 LambdaMetafactory，Lambda 会编译失败 → 用匿名内部类。
@@ -207,6 +293,107 @@ public class Api {
                 return h.url;
             }
         });
+    }
+
+    private static Host findBuiltin(String host) {
+        for (Host h : BUILTIN_HOSTS) {
+            if (h.url.equals("https://" + host + "/api/v3")) return h;
+        }
+        return null;
+    }
+
+    // ---------------- 【v2.6】官方线路下发（对齐 Venera refreshAppApi） ----------------
+
+    private static final String NETWORK_DISPATCH_URL =
+            "https://api.copy-manga.com/api/v3/system/network2?platform=3";
+
+    private static volatile List<String> RECOMMENDED = new ArrayList<String>();
+    private static volatile long RECOMMENDED_AT = 0;
+    private static final long RECOMMEND_TTL_MS = 5 * 60_000L;
+    private static final Object RECOMMEND_LOCK = new Object();
+
+    /** 当前推荐域名（过期则后台刷新，不阻塞调用方） */
+    private static List<String> recommendedHosts() {
+        if (!RECOMMENDED.isEmpty()
+                && System.currentTimeMillis() - RECOMMENDED_AT > RECOMMEND_TTL_MS) {
+            new Thread(new Runnable() {
+                public void run() { refreshRecommendedHosts(); }
+            }, "host-dispatch").start();
+        }
+        return RECOMMENDED;
+    }
+
+    /**
+     * 【v2.6】向官方线路下发接口查询推荐域名（Venera 的 refreshAppApi 同款）。
+     *
+     * 实测补充：copy202601.com / copy4000.com 虽返回 200 但章节为空（total:0），
+     * 所以这里只把它们当"候选"，最终可用性由 EndpointPool + 空数据判定共同决定。
+     */
+    public static void refreshRecommendedHosts() {
+        synchronized (RECOMMEND_LOCK) {
+            HttpURLConnection c = null;
+            try {
+                URL url = new URL(NETWORK_DISPATCH_URL);
+                c = (HttpURLConnection) url.openConnection();
+                c.setRequestMethod("GET");
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(10000);
+                c.setRequestProperty("User-Agent", UA);
+                c.setRequestProperty("source", "copyApp");
+                c.setRequestProperty("Accept", "application/json");
+                c.setRequestProperty("platform", "3");
+                c.setRequestProperty("version", "3.0.6");
+                c.setRequestProperty("referer", "com.copymanga.app-3.0.6");
+                c.setRequestProperty("region", "0");
+                c.setRequestProperty("authorization", "Token");
+                c.setRequestProperty("umstring", UMSTRING);
+                String ts = String.valueOf(System.currentTimeMillis() / 1000);
+                c.setRequestProperty("x-auth-timestamp", ts);
+                c.setRequestProperty("x-auth-signature", hmacSignatureStatic(ts));
+
+                if (c.getResponseCode() != 200) return;
+                InputStream in = c.getInputStream();
+                if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+                JSONObject j = new JSONObject(readAllStatic(in));
+                JSONObject results = j.optJSONObject("results");
+                if (results == null) return;
+                Object api = results.opt("api");
+                if (!(api instanceof JSONArray)) return;
+                List<String> hosts = new ArrayList<String>();
+                JSONArray arr = (JSONArray) api;
+                for (int i = 0; i < arr.length(); i++) {
+                    Object row = arr.opt(i);
+                    if (row instanceof JSONArray) {
+                        JSONArray r = (JSONArray) row;
+                        for (int k = 0; k < r.length(); k++) {
+                            String h = r.optString(k, "");
+                            if (h.length() > 0 && !hosts.contains(h)) hosts.add(h);
+                        }
+                    } else if (row instanceof String) {
+                        String h = (String) row;
+                        if (h.length() > 0 && !hosts.contains(h)) hosts.add(h);
+                    }
+                }
+                if (!hosts.isEmpty()) {
+                    RECOMMENDED = hosts;
+                    RECOMMENDED_AT = System.currentTimeMillis();
+                    android.util.Log.i("CopyManga", "host dispatch: " + hosts);
+                }
+            } catch (Exception e) {
+                android.util.Log.i("CopyManga", "host dispatch failed: " + e.getMessage());
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+    }
+
+    /** 静态版 HMAC（复用现有签名逻辑，异常时降级为空串） */
+    private static String hmacSignatureStatic(String ts) {
+        try {
+            return hmacSignature(ts);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     // ---------------- 底层 HTTP ----------------
@@ -394,7 +581,18 @@ public class Api {
         boolean ok = false;
         try {
             code = c.getResponseCode();
-            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
+            if (code == 210) {
+                mark210();
+                // 【v2.6】210 是**多义**错误码，必须读响应体区分：
+                //   ① 「該作品已下架或已合并…」→ 作品没了，重试无意义
+                //   ② 「Expected available in N seconds」→ 频率限制，精确等 N 秒
+                //   ③ 其他（破解客户端检测）→ 换网络/代理
+                String errBody = readErrorBody(c);
+                LAST_210_MESSAGE = extract210Message(errBody);
+                LAST_210_WAIT_SEC = parse210WaitSec(errBody);
+                throw new ApiError("风控拦截(210)"
+                        + (LAST_210_MESSAGE.isEmpty() ? "" : "：" + LAST_210_MESSAGE));
+            }
             if (code == 403) throw new ApiError("被拒绝(403)");
             if (code == 404) throw new ApiError("接口不存在(404)");
             if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
@@ -990,7 +1188,14 @@ public class Api {
         boolean ok = false;
         try {
             int code = c.getResponseCode();
-            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
+            if (code == 210) {
+                mark210();
+                String eb = readErrorBody(c);
+                LAST_210_MESSAGE = extract210Message(eb);
+                LAST_210_WAIT_SEC = parse210WaitSec(eb);
+                throw new ApiError("风控拦截(210)"
+                        + (LAST_210_MESSAGE.isEmpty() ? "" : "：" + LAST_210_MESSAGE));
+            }
             if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
             InputStream in = c.getInputStream();
             if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
@@ -1008,7 +1213,14 @@ public class Api {
         JSONObject data = new JSONObject(body);
         int code = data.optInt("code", 200);
         if (code != 200) {
-            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
+            if (code == 210) {
+                mark210();
+                String eb = readErrorBody(c);
+                LAST_210_MESSAGE = extract210Message(eb);
+                LAST_210_WAIT_SEC = parse210WaitSec(eb);
+                throw new ApiError("风控拦截(210)"
+                        + (LAST_210_MESSAGE.isEmpty() ? "" : "：" + LAST_210_MESSAGE));
+            }
             throw new ApiError("API code=" + code);
         }
         JSONObject results = data.optJSONObject("results");
@@ -1221,9 +1433,38 @@ public class Api {
             }
         } catch (Exception ignored) {
         }
-        JSONObject r = requestFast("/comic/" + pathWord
-                + "/group/default/chapters?limit=500&offset=0&in_mainland=true");
+        final String chPath = "/comic/" + pathWord
+                + "/group/default/chapters?limit=500&offset=0&in_mainland=true";
+        JSONObject r = requestFast(chPath);
         collectChapters(r, out, seen, gname);
+
+        // 【v2.6】空章节兜底：不同线路的数据**并非同步**。
+        //   实测 copy202601.com / copy4000.com 对同一作品返回 total:0（空），
+        //   而 manga2026.xyz / 2024manga.com 有完整章节。
+        //   官方线路下发接口推荐的第一个域名恰好可能是"空数据"线路，
+        //   因此这里在结果为空时主动换下一个候选线路再试（最多 3 个），
+        //   避免用户看到"0 章"而误以为作品没内容。
+        if (out.isEmpty()) {
+            int tried = 0;
+            for (Host h : fallbackChain()) {
+                if (h.url.equals(base) || tried >= 3) continue;
+                tried++;
+                try {
+                    JSONObject r2 = requestRaw(h.url, chPath, 1);
+                    List<Chapter> alt = new ArrayList<>();
+                    Set<String> seen2 = new HashSet<>();
+                    collectChapters(r2, alt, seen2, gname);
+                    if (!alt.isEmpty()) {
+                        android.util.Log.i("CopyManga",
+                                "chapters empty on " + base + " → got " + alt.size()
+                                        + " from " + h.url);
+                        rememberGoodHost(h.url);
+                        return alt;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
         return out;
     }
 
@@ -1332,7 +1573,17 @@ public class Api {
                 idxs.add(o.has("index") && !o.isNull("index") ? Integer.valueOf(o.optInt("index", -1)) : null);
             }
         }
-        return orderImages(urls, idxs);
+        List<String> ordered = orderImages(urls, idxs);
+        // 【v2.6】对齐 Venera loadEp：把原始图换成所选清晰度（c{N}x.webp），
+        //   在线阅读与下载共用同一套 URL，不再出现"下载高清、在线低清"的不一致。
+        if (Prefs.highQuality(ctx)) {
+            for (int i = 0; i < ordered.size(); i++) {
+                String u = ordered.get(i);
+                if (u == null || u.isEmpty()) continue;
+                ordered.set(i, u.replaceAll("([./])c\\d+x\\.[a-zA-Z]+$", "$1c1500x.webp"));
+            }
+        }
+        return ordered;
     }
 
     /**
