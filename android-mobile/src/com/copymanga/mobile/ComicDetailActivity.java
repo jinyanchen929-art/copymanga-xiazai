@@ -56,6 +56,12 @@ public class ComicDetailActivity extends Activity {
 
     private ChapterGridAdapter adapter;
     private TextView statusLine, favBtn, expandFoot;
+
+    // 【v2.5】210 风控：自动退避重试状态（20s → 40s → 80s，最多 3 次）
+    private int riskRetryStep = 0;
+    private final android.os.Handler riskHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable riskTick;
     /** 勾选模式：选择要下载的章节 */
     private boolean selectMode = false;
     private final java.util.Set<Integer> selected = new java.util.HashSet<>();
@@ -350,6 +356,95 @@ public class ComicDetailActivity extends Activity {
         }
     }
 
+    /**
+     * 【v2.5】展示 210 风控提示 + 自动退避重试。
+     *
+     * 210 是出口 IP 级限制（网页端章节同样被封、开代理换 IP 即恢复，官方称约 1 小时解除）。
+     * App 无法自行换 IP，但能：
+     *  1) 明确告诉用户原因与两条自助路径（切 WiFi/移动数据 = 换 IP；开代理）；
+     *  2) 「点此立即重试」——用户换好网络后一点就恢复，不必退出重进；
+     *  3) 自动退避重试 20s→40s→80s，换网络后无需任何操作也会自动恢复。
+     */
+    private void showRiskTip() {
+        cancelRiskRetry();
+        // 自动重试 3 次后不再打扰，只保留手动重试
+        if (riskRetryStep >= 3) {
+            statusLine.setTextColor(0xFFE8A33D);
+            statusLine.setText("风控210未解除：请切换 WiFi/流量 或 开代理后点此重试");
+            statusLine.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    statusLine.setOnClickListener(null);
+                    statusLine.setTextColor(0xFF6B7280);
+                    statusLine.setText("重新加载中…");
+                    riskRetryStep = 0;
+                    loadChapters();
+                }
+            });
+            return;
+        }
+        final int delaySec = new int[]{20, 40, 80}[Math.min(riskRetryStep, 2)];
+        statusLine.setTextColor(0xFFE8A33D);
+        statusLine.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                cancelRiskRetry();
+                statusLine.setOnClickListener(null);
+                statusLine.setTextColor(0xFF6B7280);
+                statusLine.setText("重新加载中…");
+                riskRetryStep = 0;
+                loadChapters();
+            }
+        });
+
+        final long deadline = System.currentTimeMillis() + delaySec * 1000L;
+        riskTick = new Runnable() {
+            public void run() {
+                long left = (deadline - System.currentTimeMillis()) / 1000;
+                if (left > 0) {
+                    statusLine.setText("风控210（换 WiFi/流量 或 开代理 可解）· " + left + "s 后自动重试 · 点此立即重试");
+                    riskHandler.postDelayed(this, 1000);
+                } else {
+                    statusLine.setText("自动重试中…");
+                    riskRetryStep++;        // 本次自动重试失败 → 下次间隔更长
+                    loadChapters();
+                }
+            }
+        };
+        riskHandler.post(riskTick);
+
+        // 首次遇到 210 时给一次说明弹窗（只弹一次，避免打扰）
+        if (riskRetryStep == 0 && !riskDialogShown) {
+            riskDialogShown = true;
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("网络受限（210）")
+                    .setMessage("官方限制：检测到非正版客户端，通常约 1 小时后自动解除。\n\n"
+                            + "可立即恢复的方式：\n"
+                            + "① 切换网络：WiFi ↔ 移动数据（换出口 IP 最快）\n"
+                            + "② 开启代理（如 clash）后点「立即重试」\n\n"
+                            + "已下载的漫画不受影响，可离线阅读。")
+                    .setPositiveButton("去重试", new android.content.DialogInterface.OnClickListener() {
+                        public void onClick(android.content.DialogInterface d, int w) {
+                            cancelRiskRetry();
+                            riskRetryStep = 0;
+                            loadChapters();
+                        }
+                    })
+                    .setNegativeButton("知道了", null)
+                    .show();
+        }
+    }
+
+    private boolean riskDialogShown = false;
+
+    private void cancelRiskRetry() {
+        if (riskTick != null) { riskHandler.removeCallbacks(riskTick); riskTick = null; }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelRiskRetry();
+        super.onDestroy();
+    }
+
     private void loadChapters() {
         net.execute(new Runnable() {
             public void run() {
@@ -362,20 +457,24 @@ public class ComicDetailActivity extends Activity {
                     final String m = String.valueOf(e.getMessage());
                     ui.post(new Runnable() {
                         public void run() {
-                            // 【v2.4】210 风控/网络失败时给出可点重试入口，
-                            //   而不是只留一行死文字（否则用户只能退出重进）。
-                            String tip = m.contains("210") || m.contains("风控")
-                                    ? "触发风控(210)，点此重试" : "章节加载失败，点此重试";
-                            statusLine.setText(tip);
-                            statusLine.setTextColor(0xFFE8A33D);
-                            statusLine.setOnClickListener(new View.OnClickListener() {
-                                public void onClick(View v) {
-                                    statusLine.setTextColor(0xFF6B7280);
-                                    statusLine.setOnClickListener(null);
-                                    statusLine.setText("重新加载中…");
-                                    loadChapters();
-                                }
-                            });
+                            boolean is210 = m.contains("210") || m.contains("风控");
+                            if (is210) {
+                                // 【v2.5】210 是出口 IP 级限制（官方：约 1 小时自动解除）。
+                                //   给出可自助解决的路径 + 自动退避重试。
+                                riskRetryStep = 0;
+                                showRiskTip();
+                            } else {
+                                statusLine.setText("章节加载失败，点此重试");
+                                statusLine.setTextColor(0xFFE8A33D);
+                                statusLine.setOnClickListener(new View.OnClickListener() {
+                                    public void onClick(View v) {
+                                        statusLine.setTextColor(0xFF6B7280);
+                                        statusLine.setOnClickListener(null);
+                                        statusLine.setText("重新加载中…");
+                                        loadChapters();
+                                    }
+                                });
+                            }
                         }
                     });
                     return;

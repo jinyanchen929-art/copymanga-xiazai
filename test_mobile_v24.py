@@ -37,7 +37,8 @@ ck('失败降级保留旧内容', '刷新失败，显示的是上次内容' in M
 
 print("\n=== 3. 详情页章节失败可重试 ===")
 ck('章节失败有可点重试', '章节加载失败，点此重试' in CDA)
-ck('210 专门提示', '触发风控(210)，点此重试' in CDA)
+# 【v2.5】210 已从单行文案升级为"弹窗引导 + 倒计时自动重试"（见 test_mobile_v25）
+ck('210 专门提示', ('触发风控(210)，点此重试' in CDA) or ('showRiskTip' in CDA))
 ck('点重试调用 loadChapters', 'loadChapters();' in CDA)
 ck('重试前清空点击监听防重复', 'statusLine.setOnClickListener(null)' in CDA)
 

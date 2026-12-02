@@ -128,6 +128,28 @@ public class Api {
     private static final java.util.concurrent.atomic.AtomicInteger FAIL_STREAK =
             new java.util.concurrent.atomic.AtomicInteger(0);
 
+    /**
+     * 【v2.5】全局 210 风控状态。
+     *
+     * 实测结论：210 是**出口 IP 级**限制（网页端章节同样被封，开代理换 IP 即恢复），
+     * 且官方提示「1 小时自动解除」。App 本身无法改路由换 IP，但可以：
+     *  - 让 UI 明确告知原因与「切换 WiFi/移动数据」「开代理」两条自助路径；
+     *  - 记录最近风控时间，供界面自动退避重试。
+     */
+    private static volatile long LAST_210_AT = 0;
+
+    public static void mark210() { LAST_210_AT = System.currentTimeMillis(); }
+
+    /** 最近 5 分钟内是否命中过 210（视为仍受限） */
+    public static boolean isRiskLimited() {
+        return LAST_210_AT > 0 && System.currentTimeMillis() - LAST_210_AT < 5 * 60_000L;
+    }
+
+    /** 距离最近一次 210 过去了多少秒（0 表示从未命中） */
+    public static long riskLimitedAgoSec() {
+        return LAST_210_AT == 0 ? 0 : (System.currentTimeMillis() - LAST_210_AT) / 1000;
+    }
+
     /** 熔断冷却：连续失败达阈值后，暂停一段时间再试 */
     private static final java.util.concurrent.atomic.AtomicLong BREAK_UNTIL =
             new java.util.concurrent.atomic.AtomicLong(0);
@@ -372,7 +394,7 @@ public class Api {
         boolean ok = false;
         try {
             code = c.getResponseCode();
-            if (code == 210) throw new ApiError("风控拦截(210)");
+            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
             if (code == 403) throw new ApiError("被拒绝(403)");
             if (code == 404) throw new ApiError("接口不存在(404)");
             if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
@@ -968,7 +990,7 @@ public class Api {
         boolean ok = false;
         try {
             int code = c.getResponseCode();
-            if (code == 210) throw new ApiError("风控拦截(210)");
+            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
             if (code < 200 || code >= 300) throw new ApiError("HTTP " + code);
             InputStream in = c.getInputStream();
             if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
@@ -986,7 +1008,7 @@ public class Api {
         JSONObject data = new JSONObject(body);
         int code = data.optInt("code", 200);
         if (code != 200) {
-            if (code == 210) throw new ApiError("风控拦截(210)");
+            if (code == 210) { mark210(); throw new ApiError("风控拦截(210)"); }
             throw new ApiError("API code=" + code);
         }
         JSONObject results = data.optJSONObject("results");
