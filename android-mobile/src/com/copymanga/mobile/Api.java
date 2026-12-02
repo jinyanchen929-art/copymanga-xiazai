@@ -407,19 +407,34 @@ public class Api {
         return new String(bos.toByteArray(), "UTF-8");
     }
 
-    /** App API 的设备指纹（首次生成后持久化到 SharedPreferences） */
+    /** App API 的设备指纹（首次生成后持久化到 SharedPreferences）
+     *  【v2.7】修正 device 格式并支持轮换：
+     *    Venera copy_manga.js 的三段指纹是
+     *      deviceinfo = `${7位数字}V-${4位数字}`
+     *      device     = `XXD.XXXXXX.XXX`（2字母+1数字.6数字.3数字）
+     *      pseudoid   = 16 位 [a-zA-Z0-9]
+     *    旧实现把 device 拼成了"Aa1Bb2.123456.123"式的变体（4字母+数字.首字母），
+     *    与官方客户端形态不符，容易被判为非正版客户端（210 的诱因之一）。 */
     private static String[] deviceFingerprint(android.content.Context ctx) {
-        if (ctx == null) return new String[]{"1234567V-1234", "Aa1Bb2.123456.123", "abcdefghij123456"};
+        if (ctx == null) return new String[]{"1234567V-1234", "Aa1.123456.123", "abcdefghij123456"};
         String di = Prefs.raw(ctx, "dev_deviceinfo", "");
         String dv = Prefs.raw(ctx, "dev_device", "");
         String po = Prefs.raw(ctx, "dev_pseudoid", "");
         if (di.isEmpty() || dv.isEmpty() || po.isEmpty()) {
             java.util.Random r = new java.util.Random();
-            di = (1000000 + r.nextInt(8999999)) + "V-" + (1000 + r.nextInt(8999));
+            // deviceinfo: 7 位数字 + "V-" + 4 位数字
+            di = (1000000 + r.nextInt(9000000)) + "V-" + (1000 + r.nextInt(9000));
+            // device: 2 字母 + 1 数字 + "." + 6 数字 + "." + 3 数字
             StringBuilder d = new StringBuilder();
-            for (int i = 0; i < 4; i++) d.append((char) ('A' + r.nextInt(26)));
-            d.append((char) ('0' + r.nextInt(10))).append('.').append(d.substring(0, 1));
+            d.append((char) ('A' + r.nextInt(26)));
+            d.append((char) ('A' + r.nextInt(26)));
+            d.append((char) ('0' + r.nextInt(10)));
+            d.append('.');
+            for (int i = 0; i < 6; i++) d.append((char) ('0' + r.nextInt(10)));
+            d.append('.');
+            for (int i = 0; i < 3; i++) d.append((char) ('0' + r.nextInt(10)));
             dv = d.toString();
+            // pseudoid: 16 位 [a-zA-Z0-9]
             String chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
             StringBuilder pb = new StringBuilder();
             for (int i = 0; i < 16; i++) pb.append(chars.charAt(r.nextInt(chars.length())));
@@ -431,15 +446,15 @@ public class Api {
         return new String[]{di, dv, po};
     }
 
-    /** HMAC-SHA256(密钥, 时间戳) → 大写 hex */
+    /** HMAC-SHA256(密钥, 时间戳) → Base64（对齐 Venera 的 Convert.hmacString） */
     public static String hmacSignature(String ts) throws Exception {
         byte[] key = android.util.Base64.decode(HMAC_SECRET_B64, android.util.Base64.DEFAULT);
         javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
         mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
         byte[] raw = mac.doFinal(ts.getBytes("UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        for (byte b : raw) sb.append(String.format("%02X", b));
-        return sb.toString();
+        // 【v2.7】Venera: Convert.hmacString(...) 输出 Base64；旧实现输出大写 hex，
+        //   与官方客户端不一致。服务端目前宽松，但按官方格式更稳妥。
+        return android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP);
     }
 
     /** 构建请求头（Web / App 两种风格） */
@@ -483,6 +498,8 @@ public class Api {
             c.setRequestProperty("version", ver == null ? appVersion : ver);
             c.setRequestProperty("webp", "1");
             c.setRequestProperty("region", "1");
+            // 【v2.7】登录态：Web 接口同样靠这个头识别账号（收藏/书架等）
+            c.setRequestProperty("authorization", token.isEmpty() ? "Token" : "Token " + token);
             return;
         }
         // ---- App API：Venera 风格签名 ----
@@ -617,6 +634,8 @@ public class Api {
             // 成功时不 disconnect：HttpURLConnection 的 keep-alive 连接池才能复用，
             // 避免每次请求都重新做 TLS 握手（手机端比网页端慢的主要原因之一）。
             if (!ok && c != null) c.disconnect();
+            // 【v2.7】设备指纹轮换（Venera auto_clear_device_info 同款）
+            if (ctx != null && Prefs.autoClearDevice(ctx)) Prefs.clearDeviceFingerprint(ctx);
         }
 
         if (body == null || body.isEmpty()) throw new ApiError("空响应");
@@ -1092,6 +1111,8 @@ public class Api {
             throw new ApiError("网络错误: " + e.getMessage());
         } finally {
             if (!ok && c != null) c.disconnect();
+            // 【v2.7】设备指纹轮换（Venera auto_clear_device_info 同款）
+            if (ctx != null && Prefs.autoClearDevice(ctx)) Prefs.clearDeviceFingerprint(ctx);
         }
         if (body == null || body.isEmpty()) throw new ApiError("空响应");
         JSONObject data = new JSONObject(body);
@@ -1207,6 +1228,8 @@ public class Api {
             throw new ApiError("网络错误: " + e.getMessage());
         } finally {
             if (!ok && c != null) c.disconnect();
+            // 【v2.7】设备指纹轮换（Venera auto_clear_device_info 同款）
+            if (ctx != null && Prefs.autoClearDevice(ctx)) Prefs.clearDeviceFingerprint(ctx);
         }
         if (body == null || body.isEmpty()) throw new ApiError("空响应");
         if (body.trim().startsWith("<")) throw new ApiError("返回HTML(非API)");
@@ -1422,6 +1445,63 @@ public class Api {
 
     /** 首屏章节：只取默认分组（一次请求，最快，先把界面点亮）
      *  【v1.8】带上默认分组名，便于 UI 分区渲染 */
+    /**
+     * 【v2.7】账号登录（对齐 Venera copy_manga.js 的 account.login）。
+     *
+     * 密码处理：Base64(password + "-" + salt)
+     *  - App 线路（platform=3）：salt 为 4 位随机数（Venera 同款）
+     *  - Web 线路（platform=1）：salt 固定 1729（官方网页端约定）
+     * 报文是 form-urlencoded，且 password 值后紧跟一个换行再 `&salt=`（服务端校验的一部分）。
+     */
+    public String login(String account, String pwd) throws Exception {
+        int salt = isAppApi()
+                ? (1000 + new java.util.Random().nextInt(9000))
+                : 1729;
+        String b64 = android.util.Base64.encodeToString(
+                (pwd + "-" + salt).getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+        String form = "username=" + account + "&password=" + b64
+                + "\n&salt=" + salt + "&authorization=Token+";
+
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/login").openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(15000);
+            applyHeaders(c);
+            c.setRequestProperty("Content-Type",
+                    "application/x-www-form-urlencoded;charset=utf-8");
+            java.io.OutputStream os = c.getOutputStream();
+            os.write(form.getBytes("UTF-8"));
+            os.flush();
+            os.close();
+
+            int code = c.getResponseCode();
+            InputStream in = code == 200 ? c.getInputStream() : c.getErrorStream();
+            if (in == null) throw new ApiError("登录失败(空响应)");
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            String body = readAll(in);
+
+            if (code == 210) { mark210(); throw new ApiError("登录被风控(210)"); }
+            if (code == 401) throw new ApiError("账号或密码错误");
+            if (code != 200) throw new ApiError("登录失败(HTTP " + code + ")");
+
+            JSONObject j = new JSONObject(body);
+            Object cd = j.opt("code");
+            if (cd != null && !"200".equals(String.valueOf(cd))) {
+                throw new ApiError("登录失败：" + j.optString("message", "code=" + cd));
+            }
+            JSONObject r = j.optJSONObject("results");
+            String tk = r == null ? "" : r.optString("token", "");
+            if (tk.isEmpty()) throw new ApiError("登录失败：未返回 token");
+            this.token = tk;
+            return tk;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     public List<Chapter> chaptersFast(String pathWord) throws Exception {
         List<Chapter> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();

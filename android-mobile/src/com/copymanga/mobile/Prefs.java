@@ -121,6 +121,47 @@ public class Prefs {
         sp(c).edit().putBoolean("hd", v).apply();
     }
 
+    // ---------- 【v2.7】账号 ----------
+    public static String token(Context c) {
+        return sp(c).getString("token", "");
+    }
+
+    public static void setToken(Context c, String t) {
+        sp(c).edit().putString("token", t == null ? "" : t).apply();
+    }
+
+    public static boolean loggedIn(Context c) {
+        return !token(c).isEmpty();
+    }
+
+    public static String userName(Context c) {
+        return sp(c).getString("username", "");
+    }
+
+    public static void setUserName(Context c, String u) {
+        sp(c).edit().putString("username", u == null ? "" : u).apply();
+    }
+
+    public static void logout(Context c) {
+        sp(c).edit().remove("token").remove("username").apply();
+    }
+
+    // ---------- 【v2.7】设备指纹轮换（对齐 Venera auto_clear_device_info） ----------
+    public static boolean autoClearDevice(Context c) {
+        return sp(c).getBoolean("auto_clear_device", false);
+    }
+
+    public static void setAutoClearDevice(Context c, boolean v) {
+        sp(c).edit().putBoolean("auto_clear_device", v).apply();
+    }
+
+    /** 清掉设备指纹，下次请求会重新随机生成一套 */
+    public static void clearDeviceFingerprint(Context c) {
+        sp(c).edit()
+                .remove("dev_deviceinfo").remove("dev_device").remove("dev_pseudoid")
+                .apply();
+    }
+
     // ---------- API 实例 ----------
     public static Api getApi(Context c) {
         String url = hostUrl(c);
@@ -136,6 +177,8 @@ public class Prefs {
         Api a = new Api(hostName(c), url, platform, version);
         a.rankHostPref = rankHost(c);
         a.ctx = c.getApplicationContext();
+        // 【v2.7】把登录 Token 注入实例，否则登录了请求也不会带授权
+        a.token = token(c);
         return a;
     }
 

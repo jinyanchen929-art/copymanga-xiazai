@@ -1853,6 +1853,158 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
     // ---------------- 设置 ----------------
 
+    /** 【v2.7】重建设置页（登录状态变化后调用） */
+    private void refreshSettingsPage() {
+        pages.set(5, buildSettings());
+        if (curTab == 5) {
+            content.removeAllViews();
+            content.addView(pages.get(5));
+        } else {
+            switchTab(5);
+        }
+    }
+
+    /**
+     * 【v2.7】账号卡片：登录 / 退出。
+     *
+     * 登录走 Api.login()（密码 Base64(pwd-salt) + form-urlencoded），
+     * 成功后 token 存 Prefs，getApi() 会把它注入每个请求的 authorization 头。
+     */
+    private View buildAccountCard() {
+        LinearLayout card = Ui.vertical(this);
+        card.setBackground(Ui.round(Ui.CARD, 14, this));
+        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+
+        LinearLayout head = Ui.horizontal(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        boolean logged = Prefs.loggedIn(this);
+        head.addView(Ui.text(this, "账号", 15, Ui.TEXT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView state = Ui.text(this, logged ? "已登录" : "未登录",
+                12, logged ? Ui.SUCCESS : Ui.TEXT2, false);
+        head.addView(state);
+        card.addView(head);
+
+        TextView sub = Ui.text(this,
+                logged ? (Prefs.userName(this).isEmpty() ? "已保存 Token" : Prefs.userName(this))
+                       : "登录后可同步收藏、查看书架",
+                11.5f, Ui.TEXT2, false);
+        sub.setPadding(0, Ui.dp(this, 6), 0, 0);
+        card.addView(sub);
+
+        TextView btn = Ui.text(this, logged ? "退出登录" : "登录账号", 13.5f,
+                logged ? Ui.WARNING : Color.WHITE, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        btn.setBackground(logged ? Ui.round(Color.parseColor("#FFF3E0"), 12, this)
+                                 : Ui.round(Ui.PRIMARY, 12, this));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 12);
+        btn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (Prefs.loggedIn(MainActivity.this)) confirmLogout();
+                else showLoginDialog();
+            }
+        });
+        card.addView(btn, lp);
+        return card;
+    }
+
+    private void confirmLogout() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("退出登录")
+                .setMessage("退出后收藏同步等功能不可用，本地已下载的漫画不受影响。")
+                .setPositiveButton("退出", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        Prefs.logout(MainActivity.this);
+                        Toast.makeText(MainActivity.this, "已退出登录", Toast.LENGTH_SHORT).show();
+                        refreshSettingsPage();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showLoginDialog() {
+        LinearLayout box = Ui.vertical(this);
+        int pad = Ui.dp(this, 20);
+        box.setPadding(pad, Ui.dp(this, 8), pad, 0);
+        final EditText etUser = new EditText(this);
+        etUser.setHint("账号（手机号/邮箱）");
+        etUser.setSingleLine(true);
+        etUser.setText(Prefs.userName(this));
+        box.addView(etUser);
+
+        final EditText etPwd = new EditText(this);
+        etPwd.setHint("密码");
+        etPwd.setSingleLine(true);
+        etPwd.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(etPwd);
+
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                .setTitle("登录拷贝漫画")
+                .setView(box)
+                .setPositiveButton("登录", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            public void onShow(android.content.DialogInterface d) {
+                dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        final String u = etUser.getText().toString().trim();
+                        String p = etPwd.getText().toString();
+                        if (u.isEmpty() || p.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "请填写账号和密码",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        doLogin(u, p, dlg);
+                    }
+                });
+            }
+        });
+        dlg.show();
+    }
+
+    private void doLogin(final String user, final String pwd,
+                         final android.app.AlertDialog dlg) {
+        final android.app.ProgressDialog pd =
+                android.app.ProgressDialog.show(this, null, "登录中…", true, false);
+        new Thread(new Runnable() {
+            public void run() {
+                String tk = null;
+                String errTmp = null;
+                try {
+                    Api api = Prefs.getApi(MainActivity.this);
+                    tk = api.login(user, pwd);
+                } catch (Exception e) {
+                    errTmp = e.getMessage() == null ? "登录失败" : e.getMessage();
+                }
+                final String ftk = tk;
+                final String err = errTmp;
+                ui.post(new Runnable() {
+                    public void run() {
+                        pd.dismiss();
+                        if (ftk != null) {
+                            Prefs.setToken(MainActivity.this, ftk);
+                            Prefs.setUserName(MainActivity.this, user);
+                            if (dlg != null) dlg.dismiss();
+                            Toast.makeText(MainActivity.this, "登录成功",
+                                    Toast.LENGTH_SHORT).show();
+                            refreshSettingsPage();
+                        } else {
+                            Toast.makeText(MainActivity.this,
+                                    "登录失败：" + err, Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }, "login").start();
+    }
+
     private View buildSettings() {
         ScrollView sv = new ScrollView(this);
         LinearLayout page = Ui.vertical(this);
@@ -1861,6 +2013,10 @@ public class MainActivity extends Activity implements Downloader.Listener {
 
         page.addView(Ui.text(this, "设置", 19, Ui.TEXT, true));
         page.addView(Ui.space(this, 12));
+
+        // ---- 【v2.7】账号 ----
+        page.addView(buildAccountCard());
+        page.addView(Ui.space(this, 14));
 
         // ---- API 管理 ----
         LinearLayout apiCard = Ui.vertical(this);
@@ -1960,6 +2116,51 @@ public class MainActivity extends Activity implements Downloader.Listener {
         row2.addView(sw);
         card.addView(row2);
         card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // ---- 【v2.7】设备指纹轮换（对齐 Venera auto_clear_device_info）----
+        LinearLayout rowDev = Ui.horizontal(this);
+        rowDev.setGravity(Gravity.CENTER_VERTICAL);
+        rowDev.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout devLeft = Ui.vertical(this);
+        devLeft.addView(Ui.text(this, "每次请求后自动清除设备信息", 14, Ui.TEXT, false));
+        TextView devHint = Ui.text(this, "每次请求都换一套设备指纹，降低被关联识别的概率（可能影响登录稳定性）",
+                11, Ui.TEXT2, false);
+        devHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        devLeft.addView(devHint);
+        rowDev.addView(devLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch swDev = new Switch(this);
+        swDev.setChecked(Prefs.autoClearDevice(this));
+        swDev.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean v) {
+                Prefs.setAutoClearDevice(MainActivity.this, v);
+                Toast.makeText(MainActivity.this,
+                        v ? "已开启：每次请求后轮换设备指纹" : "已关闭：设备指纹保持固定",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        rowDev.addView(swDev);
+        card.addView(rowDev);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
+        // 手动清除设备信息
+        LinearLayout rowClear = Ui.horizontal(this);
+        rowClear.setGravity(Gravity.CENTER_VERTICAL);
+        rowClear.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        rowClear.addView(Ui.text(this, "清除设备信息", 14, Ui.TEXT, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView clearBtn = Ui.text(this, "点击清除", 12.5f, Ui.PRIMARY, true);
+        clearBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        clearBtn.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 10, this));
+        clearBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Prefs.clearDeviceFingerprint(MainActivity.this);
+                Toast.makeText(MainActivity.this, "已清除，下次请求会重新生成",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        rowClear.addView(clearBtn);
+        card.addView(rowClear);
 
         // ---- 阅读模式（全局）----
         LinearLayout rowMode = Ui.horizontal(this);
