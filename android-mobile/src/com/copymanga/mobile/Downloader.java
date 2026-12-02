@@ -438,7 +438,12 @@ public class Downloader {
                 final int idx = i;
                 final String u0 = urls.get(i);
                 if (u0 == null || u0.isEmpty()) {
-                    t.done++;
+                    // 【v2.2】空 URL 是异常数据，计入失败（否则会被当作"已完成"，
+                    //   但磁盘上没有对应文件，导致页数对不上）
+                    synchronized (lock) {
+                        failCount.incrementAndGet();
+                        t.done++;
+                    }
                     continue;
                 }
                 futures.add(new Runnable() {
@@ -512,30 +517,53 @@ public class Downloader {
                     r.run();
                 }
             }
-            // 等待本章所有图片完成
+            // 【v2.2 修复"只下部分页就显示完成"】
+            // 旧逻辑：等待循环里 Thread.sleep 被中断 → break → 此时 fails==0
+            //         → 直接判定"已完成"，但实际只下了一部分页（单行本一卷 150+ 页时高发）。
+            // 新逻辑：
+            //   1) 中断不再当作"完成"，而是继续等（恢复中断标志但不 break）；
+            //   2) 设硬超时（每页 60s 上限），防止卡死；
+            //   3) 等待结束后**核对磁盘实际文件数**，必须等于 urls.size() 才算完成；
+            //   4) 数量不足 → 判为出错（外层重试会走断点续传只补缺页）。
+            long waitStart = System.currentTimeMillis();
+            long waitLimitMs = Math.max(120000L, (long) urls.size() * 60000L);
+            boolean interrupted = false;
             while (true) {
                 int d;
                 synchronized (lock) {
                     d = t.done;
                 }
                 if (d >= urls.size()) break;
+                if (System.currentTimeMillis() - waitStart > waitLimitMs) break;  // 硬超时
                 try {
                     Thread.sleep(60);
                 } catch (InterruptedException ie) {
-                    break;
+                    // 不再 break：记录中断，继续等待已提交的下载任务完成
+                    interrupted = true;
                 }
             }
+            if (interrupted) Thread.currentThread().interrupt();
+
             int fails;
             synchronized (lock) {
                 fails = failCount.get();
             }
+            // 【v2.2】磁盘核对：把真正落盘的有效图片数出来，只有全部到位才算完成。
+            // 这能兜住"计数到了但文件缺失""连接中途断开只写了半截"等情况。
+            int onDisk = countImagesOnDisk(dir);
             // 【v1.7】只要有图片失败就交给外层重试（断点续传会跳过已完成的，
             //   重试只补失败的图，不会重复下载）；全部失败时重试意义仍然存在，
             //   因为可能是网络暂时不通。全部成功才判定完成。
-            if (fails > 0) {
+            if (fails > 0 || onDisk < urls.size()) {
                 t.state = "出错";
-                t.error = fails >= urls.size()
-                        ? "全部图片下载失败" : (fails + " 张图片失败，可重试补下");
+                if (onDisk < urls.size()) {
+                    int missing = urls.size() - onDisk;
+                    t.error = "仅完成 " + onDisk + "/" + urls.size()
+                            + " 页（缺 " + missing + " 页），可重试补下";
+                } else {
+                    t.error = fails >= urls.size()
+                            ? "全部图片下载失败" : (fails + " 张图片失败，可重试补下");
+                }
                 t.percent = 0;
                 notifyProgress(t);
                 notifyQueue();
@@ -557,6 +585,27 @@ public class Downloader {
     }
 
     // ---------------------------------------------------------------- 图片下载（断点续传）
+
+    /**
+     * 【v2.2】统计章节目录中已完整落盘的有效图片数（不含 .part 半截图）。
+     * 用于下载完成前的磁盘核对，确保「全部页面下载完毕」才标记完成。
+     */
+    private static int countImagesOnDisk(File dir) {
+        if (dir == null) return 0;
+        File[] fs = dir.listFiles();
+        if (fs == null) return 0;
+        int n = 0;
+        for (File f : fs) {
+            if (!f.isFile()) continue;
+            String lf = f.getName().toLowerCase();
+            if (lf.endsWith(".part")) continue;    // 半截图不算
+            if (lf.endsWith(".jpg") || lf.endsWith(".jpeg")
+                    || lf.endsWith(".png") || lf.endsWith(".webp")) {
+                if (f.length() > 0) n++;
+            }
+        }
+        return n;
+    }
 
     /**
      * 下载单张图片，支持断点续传：

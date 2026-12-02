@@ -76,6 +76,26 @@ public class EndpointPool {
         }
     }
 
+    /**
+     * 【v2.2】记录一次**风控（210）**命中。
+     * 风控比普通网络失败严重得多：服务端已明确标记该入口/IP 可疑，
+     * 立刻重试只会加深封禁。因此给更长冷却（3 分钟起，递增到 30 分钟上限）。
+     */
+    public static void markRiskControl(String url) {
+        if (url == null || url.isEmpty()) return;
+        Entry e = STATES.get(url);
+        if (e == null) {
+            Entry ne = new Entry();
+            e = STATES.putIfAbsent(url, ne);
+            if (e == null) e = ne;
+        }
+        synchronized (e) {
+            e.fails += 3;                     // 风控一次约等于三次普通失败
+            long ms = Math.min(30 * 60_000L, 180_000L * Math.max(1, e.fails / 3));
+            e.coolUntil = System.currentTimeMillis() + ms;
+        }
+    }
+
     /** 记录一次成功，该地址解除冷却并重置失败计数 */
     public static void markSuccess(String url) {
         if (url == null || url.isEmpty()) return;

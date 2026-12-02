@@ -235,21 +235,28 @@ public class Api {
 
     /** 构建请求头（Web / App 两种风格） */
     private void applyHeaders(HttpURLConnection c) throws Exception {
-        // 【v1.7 伪装】UA / Accept / Referer / Accept-Language 随机化
-        c.setRequestProperty("User-Agent", Camouflage.userAgent());
-        c.setRequestProperty("Accept", Camouflage.acceptJson());
-        c.setRequestProperty("Accept-Language", Camouflage.acceptLanguage());
-        c.setRequestProperty("Accept-Encoding", "gzip");
-        // Referer：与桌面端保持一致，缺失时部分站点会拒绝
-        c.setRequestProperty("Referer", Camouflage.referer());
-        // 明确 keep-alive，复用连接减少 TLS 握手
-        // 【v1.7】少量请求随机关闭长连接，模拟真实客户端的连接重建节奏
-        if (Camouflage.randomNoKeepAlive()) {
-            c.setRequestProperty("Connection", "close");
-        } else {
-            c.setRequestProperty("Connection", "keep-alive");
-        }
         if (!isAppApi()) {
+            // 【v2.2】Web API（platform=1）伪装成「电脑浏览器访问网页端」。
+            // 之前用 App 的 COPY UA 请求网页接口，指纹自相矛盾（网页接口+客户端 UA），
+            // 反而更容易被判定异常并触发 210。这里换成完整 PC 浏览器指纹。
+            c.setRequestProperty("User-Agent", Camouflage.pcUserAgent());
+            c.setRequestProperty("Accept", "application/json, text/plain, */*");
+            c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+            c.setRequestProperty("Accept-Encoding", "gzip, deflate");
+            c.setRequestProperty("Referer", "https://www.copy20.com/");
+            // 浏览器常见的客户端提示头（缺失会暴露"非浏览器"特征）
+            c.setRequestProperty("sec-ch-ua", Camouflage.secChUa());
+            c.setRequestProperty("sec-ch-ua-mobile", "?0");
+            c.setRequestProperty("sec-ch-ua-platform", Camouflage.secChUaPlatform());
+            c.setRequestProperty("Sec-Fetch-Dest", "empty");
+            c.setRequestProperty("Sec-Fetch-Mode", "cors");
+            c.setRequestProperty("Sec-Fetch-Site", "same-site");
+            if (Camouflage.randomNoKeepAlive()) {
+                c.setRequestProperty("Connection", "close");
+            } else {
+                c.setRequestProperty("Connection", "keep-alive");
+            }
+            // 业务头（接口契约，必须保留）
             c.setRequestProperty("platform", "1");
             c.setRequestProperty("version", appVersion);
             c.setRequestProperty("webp", "1");
@@ -257,6 +264,17 @@ public class Api {
             return;
         }
         // ---- App API：Venera 风格签名 ----
+        // 【v1.7 伪装】UA / Accept / Referer / Accept-Language 随机化
+        c.setRequestProperty("User-Agent", Camouflage.userAgent());
+        c.setRequestProperty("Accept", Camouflage.acceptJson());
+        c.setRequestProperty("Accept-Language", Camouflage.acceptLanguage());
+        c.setRequestProperty("Accept-Encoding", "gzip");
+        c.setRequestProperty("Referer", Camouflage.referer());
+        if (Camouflage.randomNoKeepAlive()) {
+            c.setRequestProperty("Connection", "close");
+        } else {
+            c.setRequestProperty("Connection", "keep-alive");
+        }
         String[] dev = deviceFingerprint(ctx);
         long ts = System.currentTimeMillis() / 1000L;
         String tsStr = String.valueOf(ts);
@@ -398,8 +416,15 @@ public class Api {
                 return r;
             } catch (Exception e) {
                 last = e;
-                // 【v1.7】失败 → 该地址进入递增退避的冷却期
-                EndpointPool.markFailed(h.url);
+                String msg = e.getMessage() == null ? "" : e.getMessage();
+                // 【v2.2】风控（210）单独处理：该入口长冷却，并立刻换下一个域名，
+                //   不再原地重试（原地重试只会加深封禁）。
+                if (msg.startsWith("风控") || msg.contains("210")) {
+                    EndpointPool.markRiskControl(h.url);
+                } else {
+                    // 【v1.7】普通失败 → 该地址进入递增退避的冷却期
+                    EndpointPool.markFailed(h.url);
+                }
             }
         }
         throw last instanceof ApiError ? (ApiError) last : new ApiError(String.valueOf(

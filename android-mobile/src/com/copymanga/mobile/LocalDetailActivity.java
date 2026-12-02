@@ -274,6 +274,37 @@ public class LocalDetailActivity extends Activity {
         return 0;
     }
 
+    /**
+     * 【v2.2】刷新阅读进度显示。
+     *
+     * 问题：从阅读器返回本页时，「上次读到」「继续阅读」和章节 ▶ 高亮
+     *       仍停留在旧数据，必须退出本页重进才更新。
+     * 原因：本页原先只在 onCreate 扫描一次，没有 onResume 刷新。
+     * 方案：onResume 时只重读进度（不重新扫描磁盘），并刷新章节高亮。
+     */
+    private void refreshProgressUi() {
+        TextView prog = progView;
+        if (prog != null) {
+            String last = Prefs.lastChapter(this, comicName);
+            if (last != null && !last.isEmpty() && chapters.contains(last)) {
+                int pg = Prefs.progressPage(this, comicName, last);
+                int tt = Prefs.progressTotal(this, comicName, last);
+                prog.setText("上次读到：" + last + "  " + (pg + 1) + "/" + Math.max(tt, 1));
+            } else {
+                prog.setText("还没有阅读记录");
+            }
+        }
+        // 章节胶囊上的 ▶ 高亮依赖 lastChapter，必须重绘
+        if (adapter != null) adapter.notifyDataSetChanged();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 【v2.2】从阅读器返回 → 实时刷新进度与高亮（首次 onCreate 后也会执行一次）
+        refreshProgressUi();
+    }
+
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);

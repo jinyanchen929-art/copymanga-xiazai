@@ -37,6 +37,22 @@ public class Camouflage {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
     };
 
+    /**
+     * 【v2.2】PC 浏览器 UA 池 —— 专供 Web API（platform=1）。
+     *
+     * 为什么：Web API 的 platform=1 表示"网页端"。此前用 App 的 COPY UA
+     * 去请求 Web API，指纹自相矛盾（网页接口 + 客户端 UA），反而是异常特征。
+     * 统一成 PC 浏览器 UA + 配套的 sec-ch-ua / Sec-Fetch-* 头，
+     * 与真实"电脑浏览器访问网页端"完全一致，降低被判定为脚本的概率。
+     */
+    private static final String[] PC_UA_POOL = {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    };
+
     /** Referer 池（站点同源的不同页面） */
     private static final String[] REFERER_POOL = {
             "https://www.copy20.com/",
@@ -93,6 +109,28 @@ public class Camouflage {
     public static String userAgent() {
         if (!enabled) return Api.UA;
         return pick(UA_POOL);
+    }
+
+    /** 【v2.2】PC 浏览器 UA（Web API 专用，模拟"电脑浏览器访问网页端"） */
+    public static String pcUserAgent() {
+        if (!enabled) return Api.UA;
+        return pick(PC_UA_POOL);
+    }
+
+    /**
+     * 【v2.2】PC 浏览器的 sec-ch-ua 头（与 Chrome/Edge UA 版本匹配）。
+     * 缺失这些头时，UA 声称是 Chrome 但请求特征不像浏览器，容易被识别。
+     */
+    public static String secChUa() {
+        int r = rnd().nextInt(3);
+        if (r == 0) return "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"";
+        if (r == 1) return "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"121\", \"Google Chrome\";v=\"121\"";
+        return "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Microsoft Edge\";v=\"120\"";
+    }
+
+    /** 【v2.2】sec-ch-ua-platform（与 PC UA 匹配：Windows / macOS） */
+    public static String secChUaPlatform() {
+        return rnd().nextInt(3) == 0 ? "\"macOS\"" : "\"Windows\"";
     }
 
     /** 随机 Referer */
