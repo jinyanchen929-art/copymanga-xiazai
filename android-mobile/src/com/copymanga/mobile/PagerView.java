@@ -49,6 +49,8 @@ public class PagerView extends ViewGroup {
     private OnPageListener listener;
     /** 打开页面后的短暂保护期 + 连续点击去抖，避免"刚打开就翻页" */
     private long ignoreUntil = 0;
+    /** 【v2.3】保护期是否已用掉（只在首次进入生效，切章/重试不再重置） */
+    private boolean firstShown = false;
     private long lastTapAt = 0;
 
     public PagerView(Context c) {
@@ -94,7 +96,13 @@ public class PagerView extends ViewGroup {
         loadedUrls.clear();
         cur = 0;
         offset = 0;
-        ignoreUntil = android.os.SystemClock.uptimeMillis() + 700;
+        // 【v2.3】保护期只在"首次进入阅读器"设置一次。
+        // 之前每次 setPages（含切章、弱网重试）都重置为 now+700，
+        // 弱网反复重试时点击会被无限期忽略 → 表现为"点了没反应"。
+        if (!firstShown) {
+            firstShown = true;
+            ignoreUntil = android.os.SystemClock.uptimeMillis() + 700;
+        }
         if (urls == null) return;
         for (String u : urls) {
             ImageView iv = new ImageView(ctx);
@@ -246,17 +254,24 @@ public class PagerView extends ViewGroup {
     }
 
     private void handleTap(float x) {
-        if (pages.isEmpty()) return;
         long now = android.os.SystemClock.uptimeMillis();
+        // 【v2.3 关键修复】此前第一行是 `if (pages.isEmpty()) return;`：
+        // 弱网时章节图片 URL 还没到手 → pages 为空 → 点击被完全吞掉，
+        // 菜单栏永远出不来，用户卡在全黑页面（本次反馈的"点不出菜单"根因）。
+        // 现在无论有没有图，点击都必须能调出菜单（中间区域切工具栏）。
         if (now < ignoreUntil) return;              // 刚打开页面，忽略误触
         if (now - lastTapAt < 220) return;          // 连续点击去抖
         lastTapAt = now;
-        android.util.Log.i("CopyManga", "pager tap x=" + x + " w=" + getWidth() + " rtl=" + rtl);
+        android.util.Log.i("CopyManga", "pager tap x=" + x + " w=" + getWidth()
+                + " rtl=" + rtl + " pages=" + pages.size());
         int w = getWidth();
+        if (w <= 0) { if (listener != null) listener.onTapArea(1); return; }
         int area;
         if (x < w / 3f) area = 0;
         else if (x > w * 2f / 3f) area = 2;
         else area = 1;
+        // pages 为空时只响应"中间区域切菜单"，左右区域翻页无意义
+        if (pages.isEmpty() && area != 1) return;
         if (listener != null) listener.onTapArea(area);
     }
 

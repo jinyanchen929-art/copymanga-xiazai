@@ -75,12 +75,36 @@ public class ImgLoader {
     }
 
     public static void load(final String url, final ImageView iv) {
+        load(url, iv, 0);
+    }
+
+    /** 【v2.3】自动重试上限：弱网下最多再试 3 次（总计 4 次机会） */
+    private static final int MAX_RETRY = 3;
+
+    /**
+     * 【v2.3】带重试与占位的加载。
+     * 旧版失败时直接 return —— 页面永远黑屏，用户不知道发生了什么。
+     * 新版：失败自动退避重试（1s/2s/4s），最终失败显示可识别的占位提示。
+     */
+    private static void load(final String url, final ImageView iv, final int attempt) {
         if (iv == null || url == null || url.isEmpty()) return;
         int w = iv.getWidth();
         if (w <= 0) w = screenWidth();
         final int req = w;
         final String ck = url + "@" + req;
         iv.setTag(url);
+
+        // 【v2.3】首次尝试就放一个"加载中"占位，避免弱网时区域一片死黑什么都没
+        if (attempt == 0) {
+            UI.post(new Runnable() {
+                public void run() {
+                    if (url.equals(iv.getTag()) && iv.getDrawable() == null) {
+                        iv.setImageBitmap(placeholder(req, "加载中…", false));
+                    }
+                }
+            });
+        }
+
         // 本地图片（file:/path）
         if (url.startsWith("file:")) {
             Bitmap lb = mem.get(ck);
@@ -88,17 +112,7 @@ public class ImgLoader {
             pool.execute(new Runnable() {
                 public void run() {
                     Bitmap b = decodeSampled(url.substring(5), req);
-                    final Bitmap fb = b;
-                    if (fb == null) return;
-                    mem.put(ck, fb);
-                    UI.post(new Runnable() {
-                        public void run() {
-                            // 【v2.0】切章后旧 View 已从 ViewGroup 移除，
-                            // 此时再 setImageBitmap 会持有已废弃 Bitmap → 内存泄漏/崩溃
-                            if (iv.getParent() == null) return;
-                            if (url.equals(iv.getTag())) iv.setImageBitmap(fb);
-                        }
-                    });
+                    deliverBitmap(url, iv, b, ck, attempt, true);
                 }
             });
             return;
@@ -121,18 +135,69 @@ public class ImgLoader {
                     }
                 } catch (Exception ignored) {
                 }
-                final Bitmap fb = bmp;
-                if (fb == null) return;
-                mem.put(ck, fb);
-                UI.post(new Runnable() {
-                    public void run() {
-                        // 【v2.0】同上：避免给已移除的 View 设图
-                        if (iv.getParent() == null) return;
-                        if (url.equals(iv.getTag())) iv.setImageBitmap(fb);
-                    }
-                });
+                deliverBitmap(url, iv, bmp, ck, attempt, false);
             }
         });
+    }
+
+    /** 统一交付：成功设图 / 失败重试 / 最终失败显示占位 */
+    private static void deliverBitmap(final String url, final ImageView iv, final Bitmap bmp,
+                                      final String ck, final int attempt, final boolean local) {
+        if (bmp != null) {
+            mem.put(ck, bmp);
+            UI.post(new Runnable() {
+                public void run() {
+                    if (iv.getParent() == null) return;
+                    if (url.equals(iv.getTag())) iv.setImageBitmap(bmp);
+                }
+            });
+            return;
+        }
+        // 失败 → 退避重试（1s、2s、4s），仍失败则显示占位
+        if (attempt < MAX_RETRY) {
+            long delay = 1000L << attempt;      // 1000 / 2000 / 4000
+            UI.postDelayed(new Runnable() {
+                public void run() {
+                    if (!url.equals(iv.getTag())) return;   // 已被复用/切章
+                    if (iv.getParent() == null) return;
+                    load(url, iv, attempt + 1);
+                }
+            }, delay);
+            return;
+        }
+        UI.post(new Runnable() {
+            public void run() {
+                if (iv.getParent() == null) return;
+                if (!url.equals(iv.getTag())) return;
+                int vw = iv.getWidth() > 0 ? iv.getWidth() : screenWidth();
+                iv.setImageBitmap(placeholder(vw, "图片加载失败", true));
+            }
+        });
+    }
+
+    /** 【v2.3】生成占位图（深色底 + 提示文字），用于加载中/失败态 */
+    private static Bitmap placeholder(int width, String text, boolean failed) {
+        int w = width > 0 ? width : screenWidth();
+        int h = (int) (w * 1.4f);
+        try {
+            Bitmap bm = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+            android.graphics.Canvas c = new android.graphics.Canvas(bm);
+            c.drawColor(0xFF15151C);
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setTextAlign(android.graphics.Paint.Align.CENTER);
+            p.setColor(failed ? 0xFF9AA3B2 : 0xFF5B6272);
+            p.setTextSize(Math.max(24f, h * 0.035f));
+            c.drawText(text, w / 2f, h / 2f, p);
+            if (failed) {
+                android.graphics.Paint p2 = new android.graphics.Paint(p);
+                p2.setTextSize(Math.max(16f, h * 0.022f));
+                p2.setColor(0xFF6B7283);
+                c.drawText("请检查网络后重试", w / 2f, h / 2f + h * 0.045f, p2);
+            }
+            return bm;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** 浏览器 UA —— 图片 CDN 对非浏览器 UA 可能更严格，作为兜底重试用 */

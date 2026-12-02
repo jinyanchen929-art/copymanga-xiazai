@@ -69,6 +69,8 @@ public class ReaderActivity extends Activity {
     private FrameLayout center;
     private PagerView pager;
     private ListView scrollList;
+    /** 【v2.3】章节加载失败时的全屏提示 + 重试入口（弱网可见可操作） */
+    private LinearLayout retryOverlay;
     private ScrollAdapter scrollAdapter;
     private List<String> currentUrls = new ArrayList<>();
 
@@ -160,9 +162,8 @@ public class ReaderActivity extends Activity {
         scrollList.setVerticalScrollBarEnabled(false);
         scrollList.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2));
         scrollList.setAdapter(scrollAdapter);
-        scrollList.setOnItemClickListener(new AdapterView.OnItemClickListener() {
-            public void onItemClick(AdapterView<?> p, View v, int pos, long id) { toggleBars(); }
-        });
+        // 【v2.3】点击交给下面的 onTouch 统一处理（含弱网空列表的兜底），
+        // 这里不再用 OnItemClick，避免与 onTouch 双重触发导致菜单闪一下又消失。
         scrollList.setOnScrollListener(new AbsListView.OnScrollListener() {
             public void onScrollStateChanged(AbsListView v, int s) {
                 if (s == SCROLL_STATE_IDLE) saveProgressNow();
@@ -171,9 +172,44 @@ public class ReaderActivity extends Activity {
                 updateIndicator(first, total);
             }
         });
+        // 【v2.3】弱网时 ListView 可能没有条目（图片未加载），OnItemClick 不会触发，
+        // 导致点击无法调出菜单。这里补一个触摸兜底：轻点空白处也能切工具栏。
+        scrollList.setOnTouchListener(new View.OnTouchListener() {
+            private float downX, downY;
+            private long downAt;
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        downX = e.getX(); downY = e.getY();
+                        downAt = System.currentTimeMillis();
+                        return false;
+                    case android.view.MotionEvent.ACTION_UP:
+                        // 位移小、时间短 → 视为点击
+                        if (Math.abs(e.getX() - downX) < Ui.dp(ReaderActivity.this, 12)
+                                && Math.abs(e.getY() - downY) < Ui.dp(ReaderActivity.this, 12)
+                                && System.currentTimeMillis() - downAt < 350) {
+                            toggleBars();
+                        }
+                        return false;
+                }
+                return false;
+            }
+        });
         center.addView(scrollList, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         scrollList.setVisibility(View.GONE);
+
+        // 【v2.3】加载失败提示层（默认隐藏，弱网失败时显示并可点击重试）
+        retryOverlay = Ui.vertical(this);
+        retryOverlay.setGravity(Gravity.CENTER);
+        retryOverlay.setBackgroundColor(BG);
+        retryOverlay.setVisibility(View.GONE);
+        retryOverlay.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { retryLoadCurrentChapter(); }
+        });
+        center.addView(retryOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---------- 顶部悬浮栏 ----------
         topBar = Ui.horizontal(this);
@@ -479,6 +515,7 @@ public class ReaderActivity extends Activity {
                             // 【v2.0】三重防护：Activity 销毁 / 令牌过期 / 索引越界
                             if (destroyed || token != loadToken.get()) return;
                             if (idx < 0 || idx >= uuids.size()) return;
+                            hideRetryOverlay();      // 【v2.3】加载成功 → 收掉失败提示
                             resetPage = true;   // 新章节从第 1 页开始
                             currentUrls = urls;
                             applyMode();
@@ -493,9 +530,9 @@ public class ReaderActivity extends Activity {
                         public void run() {
                             if (destroyed || token != loadToken.get()) return;
                             if (subTitleView != null)
-                                subTitleView.setText(chName + " · 加载失败：" + e.getMessage());
-                            if (!destroyed) Toast.makeText(ReaderActivity.this, "加载失败：" + e.getMessage(),
-                                    Toast.LENGTH_LONG).show();
+                                subTitleView.setText(chName + " · 加载失败");
+                            // 【v2.3】显示可点击的全屏重试提示，而不是只弹个 Toast 就黑屏
+                            showRetryOverlay("第 " + (index + 1) + " 章加载失败");
                         }
                     });
                 }
@@ -539,12 +576,15 @@ public class ReaderActivity extends Activity {
                             // 【v2.0】三重防护
                             if (destroyed || token != loadToken.get()) return;
                             if (idx < 0 || idx >= localChapters.size()) return;
+                            hideRetryOverlay();      // 【v2.3】加载成功 → 收掉失败提示
                             resetPage = true;
                             currentUrls = urls;
                             applyMode();
                             if (subTitleView != null) subTitleView.setText(chName + " · " + urls.size() + " 页");
-                            if (urls.isEmpty() && !destroyed)
+                            if (urls.isEmpty() && !destroyed) {
                                 Toast.makeText(ReaderActivity.this, "本地没有图片", Toast.LENGTH_SHORT).show();
+                                showRetryOverlay("本章本地没有图片");
+                            }
                             if (restore) restoreProgress(chName, urls.size());
                             recordHistory(chName, 0, urls.size());
                             restartAuto();
@@ -555,12 +595,56 @@ public class ReaderActivity extends Activity {
                         public void run() {
                             if (destroyed || token != loadToken.get()) return;
                             if (subTitleView != null)
-                                subTitleView.setText(chName + " · 加载失败：" + e.getMessage());
+                                subTitleView.setText(chName + " · 加载失败");
+                            showRetryOverlay("第 " + (index + 1) + " 章加载失败");
                         }
                     });
                 }
             }
         });
+    }
+
+    /**
+     * 【v2.3】显示加载失败提示层（弱网下可见、可点重试）。
+     */
+    private void showRetryOverlay(String msg) {
+        if (retryOverlay == null) return;
+        retryOverlay.removeAllViews();
+        TextView emoji = Ui.text(this, "☁", 44, 0xFF5B6272, false);
+        emoji.setGravity(Gravity.CENTER);
+        retryOverlay.addView(emoji);
+
+        TextView t1 = Ui.text(this, msg == null || msg.isEmpty() ? "网络连接不稳定" : msg,
+                15f, 0xFF9AA3B2, false);
+        t1.setGravity(Gravity.CENTER);
+        t1.setPadding(0, Ui.dp(this, 10), 0, 0);
+        retryOverlay.addView(t1);
+
+        TextView btn = Ui.text(this, "点击重试", 14f, Color.WHITE, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(panel(0xFF6C5CE7, 14f));
+        btn.setPadding(Ui.dp(this, 26), Ui.dp(this, 10), Ui.dp(this, 26), Ui.dp(this, 10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 18);
+        retryOverlay.addView(btn, lp);
+
+        retryOverlay.setVisibility(View.VISIBLE);
+        retryOverlay.bringToFront();
+        // 失败时把工具栏亮出来，避免用户又遇到"点不出菜单"
+        setBars(true);
+        if (hideTask != null) autoHide.removeCallbacks(hideTask);
+    }
+
+    private void hideRetryOverlay() {
+        if (retryOverlay != null) retryOverlay.setVisibility(View.GONE);
+    }
+
+    /** 重新加载当前章节 */
+    private void retryLoadCurrentChapter() {
+        hideRetryOverlay();
+        if (localDir != null) loadLocalChapter(index, false);
+        else loadOnline(index, false);
     }
 
     /** 切换章节：返回 false 表示已到边界 */

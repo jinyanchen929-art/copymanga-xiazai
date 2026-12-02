@@ -29,7 +29,7 @@ echo "==> 3/5 javac"
 find src "$OUT/gen" -name "*.java" > "$OUT/sources.txt"
 JAVAC_LOG="$OUT/javac.log"
 set +e
-"$JAVA_BIN/javac.exe" -encoding UTF-8 -source 8 -target 8 \
+"$JAVA_BIN/javac.exe" -J-Xmx384m -J-Xss512k -encoding UTF-8 -source 8 -target 8 \
   -bootclasspath "$PLATFORM" -classpath "$PLATFORM" \
   -d "$OUT/classes" @"$OUT/sources.txt" > "$JAVAC_LOG" 2>&1
 JRC=$?
