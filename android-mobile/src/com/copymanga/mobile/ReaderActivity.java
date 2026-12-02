@@ -47,6 +47,15 @@ public class ReaderActivity extends Activity {
 
     private final ExecutorService net = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
+    /** 【v2.0】Activity 是否已销毁 —— 后台回调必须检查，避免访问已释放的控件 */
+    private volatile boolean destroyed = false;
+    /**
+     * 【v2.0】加载请求令牌：每次切章 +1。
+     * 旧实现只用 `idx != index` 判断，连续快速切章（1→2→3，再切回1）时
+     * idx 会与当前 index 相同，导致旧请求的结果覆盖新章节 → 状态错乱甚至崩溃。
+     */
+    private final java.util.concurrent.atomic.AtomicInteger loadToken =
+            new java.util.concurrent.atomic.AtomicInteger(0);
 
     private String pw, comicName = "", localDir, title, chapterName = "", coverUrl = "";
     private ArrayList<String> names = new ArrayList<>();     // 章节名（在线）
@@ -449,15 +458,16 @@ public class ReaderActivity extends Activity {
 
     private void loadOnline(final int idx, final boolean restore) {
         if (idx < 0 || idx >= uuids.size()) {
-            Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
+            if (!destroyed) Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
             return;
         }
+        final int token = loadToken.incrementAndGet();
         index = idx;
         final String chName = names.get(idx);
         chapterName = chName;
-        titleView.setText(comicName.isEmpty() ? chName : comicName);
-        subTitleView.setText(chName + " · 加载中…");
-        currentUrls = new ArrayList<>();
+        if (titleView != null) titleView.setText(comicName.isEmpty() ? chName : comicName);
+        if (subTitleView != null) subTitleView.setText(chName + " · 加载中…");
+        currentUrls = new ArrayList<String>();
         applyMode();
         net.execute(new Runnable() {
             public void run() {
@@ -466,11 +476,13 @@ public class ReaderActivity extends Activity {
                     final List<String> urls = api.chapterImages(pw, uuids.get(idx));
                     ui.post(new Runnable() {
                         public void run() {
-                            if (idx != index) return;  // 已切走
+                            // 【v2.0】三重防护：Activity 销毁 / 令牌过期 / 索引越界
+                            if (destroyed || token != loadToken.get()) return;
+                            if (idx < 0 || idx >= uuids.size()) return;
                             resetPage = true;   // 新章节从第 1 页开始
                             currentUrls = urls;
                             applyMode();
-                            subTitleView.setText(chName + " · " + urls.size() + " 页");
+                            if (subTitleView != null) subTitleView.setText(chName + " · " + urls.size() + " 页");
                             if (restore) restoreProgress(chName, urls.size());
                             recordHistory(chName, 0, urls.size());
                             restartAuto();
@@ -479,8 +491,10 @@ public class ReaderActivity extends Activity {
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         public void run() {
-                            subTitleView.setText(chName + " · 加载失败：" + e.getMessage());
-                            Toast.makeText(ReaderActivity.this, "加载失败：" + e.getMessage(),
+                            if (destroyed || token != loadToken.get()) return;
+                            if (subTitleView != null)
+                                subTitleView.setText(chName + " · 加载失败：" + e.getMessage());
+                            if (!destroyed) Toast.makeText(ReaderActivity.this, "加载失败：" + e.getMessage(),
                                     Toast.LENGTH_LONG).show();
                         }
                     });
@@ -491,48 +505,60 @@ public class ReaderActivity extends Activity {
 
     private void loadLocalChapter(final int idx, final boolean restore) {
         if (idx < 0 || idx >= localChapters.size()) {
-            Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
+            if (!destroyed) Toast.makeText(this, "没有更多章节了", Toast.LENGTH_SHORT).show();
             return;
         }
+        final int token = loadToken.incrementAndGet();
         index = idx;
         final String chName = localChapters.get(idx);
         chapterName = chName;
-        titleView.setText(comicName.isEmpty() ? chName : comicName);
-        subTitleView.setText(chName + " · 加载中…");
-        currentUrls = new ArrayList<>();
+        if (titleView != null) titleView.setText(comicName.isEmpty() ? chName : comicName);
+        if (subTitleView != null) subTitleView.setText(chName + " · 加载中…");
+        currentUrls = new ArrayList<String>();
         applyMode();
         final File dir = new File(new File(Downloader.rootDir(this),
                 Downloader.safe(comicName)), Downloader.safe(chName));
         net.execute(new Runnable() {
             public void run() {
-                final List<String> urls = new ArrayList<>();
-                File[] fs = dir.listFiles();
-                if (fs != null) {
-                    // 【v1.9】页面按自然序排列（0002.jpg 应在 0010.jpg 之前）
-                    NaturalSort.sort(fs);
-                    for (File f : fs) {
-                        String lf = f.getName().toLowerCase();
-                        if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")
-                                || lf.endsWith(".webp")) {
-                            urls.add("file:" + f.getAbsolutePath());
+                try {
+                    final List<String> urls = new ArrayList<String>();
+                    File[] fs = dir.listFiles();
+                    if (fs != null) {
+                        // 【v1.9】页面按自然序排列（0002.jpg 应在 0010.jpg 之前）
+                        NaturalSort.sort(fs);
+                        for (File f : fs) {
+                            String lf = f.getName().toLowerCase();
+                            if (lf.endsWith(".jpg") || lf.endsWith(".jpeg") || lf.endsWith(".png")
+                                    || lf.endsWith(".webp")) {
+                                urls.add("file:" + f.getAbsolutePath());
+                            }
                         }
                     }
+                    ui.post(new Runnable() {
+                        public void run() {
+                            // 【v2.0】三重防护
+                            if (destroyed || token != loadToken.get()) return;
+                            if (idx < 0 || idx >= localChapters.size()) return;
+                            resetPage = true;
+                            currentUrls = urls;
+                            applyMode();
+                            if (subTitleView != null) subTitleView.setText(chName + " · " + urls.size() + " 页");
+                            if (urls.isEmpty() && !destroyed)
+                                Toast.makeText(ReaderActivity.this, "本地没有图片", Toast.LENGTH_SHORT).show();
+                            if (restore) restoreProgress(chName, urls.size());
+                            recordHistory(chName, 0, urls.size());
+                            restartAuto();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        public void run() {
+                            if (destroyed || token != loadToken.get()) return;
+                            if (subTitleView != null)
+                                subTitleView.setText(chName + " · 加载失败：" + e.getMessage());
+                        }
+                    });
                 }
-                ui.post(new Runnable() {
-                    public void run() {
-                        if (idx != index) return;
-                        resetPage = true;   // 新章节从第 1 页开始
-                        currentUrls = urls;
-                        applyMode();
-                        subTitleView.setText(chName + " · " + urls.size() + " 页");
-                        if (urls.isEmpty()) {
-                            Toast.makeText(ReaderActivity.this, "本地没有图片", Toast.LENGTH_SHORT).show();
-                        }
-                        if (restore) restoreProgress(chName, urls.size());
-                        recordHistory(chName, 0, urls.size());
-                        restartAuto();
-                    }
-                });
             }
         });
     }
@@ -725,6 +751,24 @@ public class ReaderActivity extends Activity {
         saveProgressNow();
         stopAuto();
         super.onPause();
+    }
+
+    /**
+     * 【v2.0】彻底清理异步资源 —— 这是切章/返回后闪退的主要原因。
+     * 原实现没有 onDestroy：网络线程池与三个 Handler 仍持有 Activity，
+     * 回调在 Activity 结束后访问已释放控件 → 崩溃并回主界面。
+     */
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        loadToken.incrementAndGet();          // 让所有在途请求失效
+        try { stopAuto(); } catch (Exception ignored) {}
+        try { ui.removeCallbacksAndMessages(null); } catch (Exception ignored) {}
+        try { autoHandler.removeCallbacksAndMessages(null); } catch (Exception ignored) {}
+        try { autoHide.removeCallbacksAndMessages(null); } catch (Exception ignored) {}
+        try { if (pager != null) pager.destroy(); } catch (Exception ignored) {}
+        try { net.shutdownNow(); } catch (Exception ignored) {}
+        super.onDestroy();
     }
 
     @Override

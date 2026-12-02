@@ -1042,6 +1042,18 @@ public class Api {
     }
 
     /**
+     * 判断是否为默认分组。
+     * 服务端返回的默认组名可能是「默认」「默認」「Default」等多种写法，
+     * 必须统一识别，否则会被误当成"单行本/番外"分组。
+     */
+    public static boolean isDefaultGroup(String name) {
+        if (name == null) return true;
+        String n = name.trim().toLowerCase();
+        return n.isEmpty() || n.equals("默认") || n.equals("默認")
+                || n.equals("default") || n.equals("默认分组") || n.equals("主线");
+    }
+
+    /**
      * 取章节分组清单。
      *
      * 【v1.8 修复】分组信息只在**漫画详情接口** /comic2/{pw} 的 results.groups 里，

@@ -79,7 +79,16 @@ public class PagerView extends ViewGroup {
 
     /** 重新加载页面（urls 为图片地址，可为 http 或 file:） */
     public void setPages(List<String> urls) {
-        for (ImageView v : pages) removeView(v);
+        // 【v2.0】切章时先取消旧动画，否则旧章的动画结束回调会在新章数据上执行
+        if (runningAnim != null) {
+            try { runningAnim.cancel(); } catch (Exception ignored) {}
+            runningAnim = null;
+        }
+        // 【v2.0】释放旧章的图片再移除 View，避免 Bitmap 随 View 一起滞留
+        for (ImageView v : pages) {
+            try { v.setImageDrawable(null); } catch (Exception ignored) {}
+            removeView(v);
+        }
         pages.clear();
         pageUrls.clear();
         loadedUrls.clear();
@@ -103,6 +112,29 @@ public class PagerView extends ViewGroup {
 
     /** 每个 ImageView 当前已加载的 URL（与 ImageView 的 tag 分开，避免互相覆盖） */
     private final ArrayList<String> loadedUrls = new ArrayList<>();
+
+    /** 当前进行中的翻页动画（切章/销毁时必须取消，否则旧回调会写坏新章节状态） */
+    private ValueAnimator runningAnim = null;
+    private boolean destroyed = false;
+
+    /** Activity 销毁时调用：取消动画并释放所有图片，避免内存泄漏与崩溃 */
+    public void destroy() {
+        destroyed = true;
+        if (runningAnim != null) {
+            try { runningAnim.cancel(); } catch (Exception ignored) {}
+            runningAnim = null;
+        }
+        releaseAll();
+    }
+
+    /** 释放所有已加载的图片（切章时先释放旧章，避免内存峰值叠加） */
+    private void releaseAll() {
+        for (int i = 0; i < pages.size(); i++) {
+            ImageView v = pages.get(i);
+            try { v.setImageDrawable(null); } catch (Exception ignored) {}
+        }
+        for (int i = 0; i < loadedUrls.size(); i++) loadedUrls.set(i, null);
+    }
 
     /** 懒加载：只加载当前页 ±PRELOAD 的图片，其余释放 */
     private void updateWindow() {
@@ -251,7 +283,9 @@ public class PagerView extends ViewGroup {
         animateOffset(0, new Runnable() {
             @Override
             public void run() {
-                cur = t;
+                // 【v2.0】切章后 pages 已换，旧目标页码可能越界 → clamp
+                if (pages.isEmpty()) return;
+                cur = Math.max(0, Math.min(t, pages.size() - 1));
                 offset = 0;
                 layoutPages();
                 updateWindow();
@@ -265,20 +299,40 @@ public class PagerView extends ViewGroup {
     }
 
     private void animateOffset(float to, final Runnable end) {
+        if (destroyed) return;
+        if (runningAnim != null) {
+            try { runningAnim.cancel(); } catch (Exception ignored) {}
+        }
         final float from = offset;
         ValueAnimator va = ValueAnimator.ofFloat(from, to);
+        runningAnim = va;
+        final boolean[] animCancelled = new boolean[]{false};
         va.setDuration(180);
         va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
-                offset = (Float) animation.getAnimatedValue();
-                layoutPages();
+                if (destroyed) return;
+                try {
+                    offset = (Float) animation.getAnimatedValue();
+                    layoutPages();
+                } catch (Exception ignored) {
+                }
             }
         });
         va.addListener(new android.animation.AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(android.animation.Animator animation) {
-                if (end != null) end.run();
+                if (runningAnim == animation) runningAnim = null;
+                // 【v2.0】动画被取消（切章/销毁）时不要执行结束回调
+                if (destroyed || animCancelled[0]) return;
+                if (end != null) {
+                    try { end.run(); } catch (Exception ignored) {}
+                }
+            }
+
+            @Override
+            public void onAnimationCancel(android.animation.Animator animation) {
+                animCancelled[0] = true;
             }
         });
         va.start();
@@ -296,7 +350,9 @@ public class PagerView extends ViewGroup {
         animateOffset(to, new Runnable() {
             @Override
             public void run() {
-                cur = t;
+                if (pages.isEmpty()) return;
+                // 【v2.0】clamp 防止切章后旧目标越界
+                cur = Math.max(0, Math.min(t, pages.size() - 1));
                 offset = 0;
                 layoutPages();
                 // 【关键】必须重新加载新页图片，否则整屏黑（此前遗漏导致黑屏）

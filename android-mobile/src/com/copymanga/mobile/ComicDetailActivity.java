@@ -25,6 +25,7 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -46,6 +47,12 @@ public class ComicDetailActivity extends Activity {
     private final List<Api.Chapter> chapters = new ArrayList<>();
     /** uuid → 本地已下载图片张数 */
     private final Map<String, Integer> localMap = new HashMap<>();
+    /**
+     * 【v2.0】分组清单：group 名 → 该组章节在 chapters 中的下标。
+     * 用于「单行本」等分组入口；章节加载完成后重建。
+     */
+    private final Map<String, List<Integer>> groupIndex = new LinkedHashMap<String, List<Integer>>();
+    private TextView groupBtn;
 
     private ChapterGridAdapter adapter;
     private TextView statusLine, favBtn, expandFoot;
@@ -167,6 +174,15 @@ public class ComicDetailActivity extends Activity {
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         secRow.addView(statusLine, slp);
+        // 【v2.0】单行本/分组入口：仅当漫画存在非默认分组时显示
+        groupBtn = Ui.text(this, "单行本", 12.5f, Ui.PRIMARY, true);
+        groupBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        groupBtn.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        groupBtn.setVisibility(View.GONE);
+        groupBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showGroupPicker(); }
+        });
+        secRow.addView(groupBtn);
         head.addView(secRow);
 
         expandFoot = Ui.text(this, "", 12.5f, Ui.PRIMARY, true);
@@ -362,6 +378,7 @@ public class ComicDetailActivity extends Activity {
                         localMap.clear();
                         localMap.putAll(lm);
                         rebuildRows();          // 【v1.8】按分组重建行模型
+                        rebuildGroupIndex();    // 【v2.0】刷新单行本入口
                         adapter.notifyDataSetChanged();
                         statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
                         updateExpandFoot();
@@ -384,6 +401,7 @@ public class ComicDetailActivity extends Activity {
                             chapters.addAll(extra);
                             localMap.putAll(lm2);
                             rebuildRows();      // 【v1.8】补齐分组后重建行模型
+                            rebuildGroupIndex(); // 【v2.0】补齐分组后刷新单行本入口
                             adapter.notifyDataSetChanged();
                             statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
                             updateExpandFoot();
@@ -585,6 +603,88 @@ public class ComicDetailActivity extends Activity {
     // ------------------------------------------------------------ 章节网格
 
     /**
+     * 【v2.0】按 group 聚合章节下标，并刷新「单行本」入口按钮。
+     * 默认分组不算"单行本入口"（它本就是主线章节）。
+     */
+    private void rebuildGroupIndex() {
+        groupIndex.clear();
+        for (int i = 0; i < chapters.size(); i++) {
+            Api.Chapter c = chapters.get(i);
+            String g = (c.group == null || c.group.isEmpty()) ? "默认" : c.group;
+            List<Integer> ids = groupIndex.get(g);
+            if (ids == null) {
+                ids = new ArrayList<Integer>();
+                groupIndex.put(g, ids);
+            }
+            ids.add(i);
+        }
+        if (groupBtn == null) return;
+        // 找出非默认分组（用 Api.isDefaultGroup 统一识别「默認/默认/Default」）
+        List<String> others = new ArrayList<String>();
+        for (String g : groupIndex.keySet()) {
+            if (!Api.isDefaultGroup(g) && groupIndex.get(g) != null && !groupIndex.get(g).isEmpty()) {
+                others.add(g);
+            }
+        }
+        if (others.isEmpty()) {
+            groupBtn.setVisibility(View.GONE);
+            return;
+        }
+        groupBtn.setVisibility(View.VISIBLE);
+        groupBtn.setText(others.get(0) + " (" + groupIndex.get(others.get(0)).size() + ")");
+    }
+
+    /**
+     * 【v2.0】分组入口：弹出分组列表供用户选择，再展示该组章节。
+     * 这样即使折叠状态只显示前 20 章，用户也能直达单行本等分组。
+     */
+    private void showGroupPicker() {
+        if (groupIndex.isEmpty()) rebuildGroupIndex();
+        final List<String> groups = new ArrayList<String>();
+        for (String g : groupIndex.keySet()) {
+            if (!Api.isDefaultGroup(g) && !groupIndex.get(g).isEmpty()) groups.add(g);
+        }
+        if (groups.isEmpty()) {
+            Toast.makeText(this, "本书暂无单行本/番外分组", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[groups.size()];
+        for (int i = 0; i < groups.size(); i++) {
+            labels[i] = groups.get(i) + "（" + groupIndex.get(groups.get(i)).size() + " 章）";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择分组")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        showGroupChapters(groups.get(which));
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 展示某个分组的章节列表（点击章节点章节菜单） */
+    private void showGroupChapters(final String group) {
+        final List<Integer> ids = groupIndex.get(group);
+        if (ids == null || ids.isEmpty()) return;
+        String[] names = new String[ids.size()];
+        for (int i = 0; i < ids.size(); i++) {
+            Api.Chapter c = chapters.get(ids.get(i));
+            int local = localMap.containsKey(c.uuid) ? localMap.get(c.uuid) : 0;
+            names[i] = (local > 0 ? "✓ " : "") + c.name;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(group + "（" + ids.size() + " 章）")
+                .setItems(names, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        if (which >= 0 && which < ids.size()) showChapterMenu(ids.get(which));
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    /**
      * 渲染行模型。
      * 【v1.8】章节按分组（默认 / 单行本 / 番外篇 …）分区展示，
      * 行分为两种：分组标题行、章节胶囊行。
@@ -686,7 +786,14 @@ public class ComicDetailActivity extends Activity {
                 cv = box;
             }
             ((TextView) box.findViewWithTag("gt")).setText(rm.group);
-            ((TextView) box.findViewWithTag("gc")).setText(rm.count + " 章");
+            ((TextView) box.findViewWithTag("gc")).setText(rm.count + " 章" + "  ›");
+            // 【v2.0】点击分组标题 → 打开该分组章节列表（单行本等）
+            final String g = rm.group;
+            box.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (groupIndex.containsKey(g)) showGroupChapters(g);
+                }
+            });
             return box;
         }
 

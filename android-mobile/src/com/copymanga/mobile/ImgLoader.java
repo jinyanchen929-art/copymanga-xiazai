@@ -93,6 +93,9 @@ public class ImgLoader {
                     mem.put(ck, fb);
                     UI.post(new Runnable() {
                         public void run() {
+                            // 【v2.0】切章后旧 View 已从 ViewGroup 移除，
+                            // 此时再 setImageBitmap 会持有已废弃 Bitmap → 内存泄漏/崩溃
+                            if (iv.getParent() == null) return;
                             if (url.equals(iv.getTag())) iv.setImageBitmap(fb);
                         }
                     });
@@ -123,6 +126,8 @@ public class ImgLoader {
                 mem.put(ck, fb);
                 UI.post(new Runnable() {
                     public void run() {
+                        // 【v2.0】同上：避免给已移除的 View 设图
+                        if (iv.getParent() == null) return;
                         if (url.equals(iv.getTag())) iv.setImageBitmap(fb);
                     }
                 });
