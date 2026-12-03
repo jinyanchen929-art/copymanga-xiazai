@@ -110,21 +110,31 @@ public class DownloadService extends Service {
         return START_STICKY;
     }
 
-    /** 统计未完成 / 已完成章节数，并计算综合进度 */
+    /** 统计未完成 / 已完成章节数，并计算综合进度
+     *  【v3.2 修复】旧算法 percentSum / total 用整数除法：
+     *    225 章队列里单章下载到 100% 也只贡献 100/225 = 0，
+     *    进度条长期静止不动，只有进 App 才看到列表里单章在动。
+     *  新算法：分母只用「已完成 + 已开始」的任务数，
+     *    已完成记 100%，正在下的记自己的实时 percent → 进度条持续推进。 */
     private void updateNotification() {
         if (notifier == null || downloader == null) return;
-        int done = 0, total = 0, percentSum = 0;
+        int done = 0, total = 0, started = 0, percentSum = 0;
         synchronized (downloader.queue) {
             for (Downloader.Task t : downloader.queue) {
                 total++;
                 if (isTerminal(t.state)) {
                     if ("已完成".equals(t.state) || "无内容".equals(t.state)) done++;
-                } else {
+                } else if (t.percent > 0 || "下载中".equals(t.state)
+                        || "重试中".equals(t.state) || "等待重试".equals(t.state)) {
+                    started++;
                     percentSum += Math.max(0, Math.min(100, t.percent));
                 }
             }
         }
-        int percent = total > 0 ? percentSum / total : 0;
+        int percent;
+        if (total == 0) percent = 0;
+        else if (done + started == 0) percent = (done * 100) / total;
+        else percent = (done * 100 + percentSum) / (done + started);
         notifier.notify(DownloadNotifier.NOTIF_ID,
                 notifier.progress("拷贝漫画下载中", done, total, percent));
     }

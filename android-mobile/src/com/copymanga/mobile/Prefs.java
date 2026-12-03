@@ -387,6 +387,17 @@ public class Prefs {
         sp(c).edit().putInt("dl_concurrent", Math.max(1, Math.min(8, v))).apply();
     }
 
+    // ---------- 【v3.2】图片下载并发（与章节并发分离） ----------
+    /** 图片并发数：默认 6，范围 1~16。与章节并发独立配置。 */
+    public static int concurrentImages(Context c) {
+        int v = sp(c).getInt("dl_images_concurrent", 6);
+        return Math.max(1, Math.min(16, v));
+    }
+
+    public static void setConcurrentImages(Context c, int v) {
+        sp(c).edit().putInt("dl_images_concurrent", Math.max(1, Math.min(16, v))).apply();
+    }
+
     // ---------- 下载自动重试策略（v1.7） ----------
     /** 自动重试次数上限（0=不自动重试，最大 10，默认 3） */
     public static int maxRetries(Context c) {

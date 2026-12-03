@@ -29,6 +29,9 @@ public class PagerView extends ViewGroup {
         /** 末页继续滑动 → 下一章 */
         void onSwipeNextChapter();
 
+        /** 【v3.2】首页反向滑动 → 上一章 */
+        void onSwipePrevChapter();
+
         /** 点击区域：0=左 1=中 2=右 */
         void onTapArea(int area);
 
@@ -289,6 +292,12 @@ public class PagerView extends ViewGroup {
             // 末页继续滑 → 进入下一章
             animateOffset(0);
             if (listener != null) listener.onSwipeNextChapter();
+            return;
+        }
+        if (target < 0 && Math.abs(effective) > threshold) {
+            // 【v3.2】首页反向滑 → 进入上一章
+            animateOffset(0);
+            if (listener != null) listener.onSwipePrevChapter();
             return;
         }
         if (target < 0 || target >= pages.size()) {

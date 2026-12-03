@@ -148,6 +148,11 @@ public class ReaderActivity extends Activity {
                 // 末页继续滑动 → 直接进入下一章
                 gotoChapter(index + 1);
             }
+
+            public void onSwipePrevChapter() {
+                // 【v3.2】首页反向滑动 → 进入上一章
+                gotoChapter(index - 1);
+            }
         });
         center.addView(pager, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -190,6 +195,21 @@ public class ReaderActivity extends Activity {
                                 && Math.abs(e.getY() - downY) < Ui.dp(ReaderActivity.this, 12)
                                 && System.currentTimeMillis() - downAt < 350) {
                             toggleBars();
+                        } else {
+                            // 【v3.2】滚动模式跨章：已在末屏还继续上滑 → 下一章；
+                            //   已在首屏还继续下滑 → 上一章。与翻页模式行为一致。
+                            float dy = e.getY() - downY;
+                            long dt = System.currentTimeMillis() - downAt;
+                            int thr = Ui.dp(ReaderActivity.this, 90);
+                            if (dt < 600 && Math.abs(dy) > thr
+                                    && Math.abs(dy) > Math.abs(e.getX() - downX)) {
+                                int cnt = scrollAdapter.getCount();
+                                if (dy < 0 && scrollList.getLastVisiblePosition() >= cnt - 1) {
+                                    gotoChapter(index + 1);
+                                } else if (dy > 0 && scrollList.getFirstVisiblePosition() == 0) {
+                                    gotoChapter(index - 1);
+                                }
+                            }
                         }
                         return false;
                 }
@@ -647,8 +667,22 @@ public class ReaderActivity extends Activity {
         else loadOnline(index, false);
     }
 
-    /** 切换章节：返回 false 表示已到边界 */
+    /** 切换章节：返回 false 表示已到边界
+     *  【v3.2】加切章防抖：跨章滑动是异步加载，1.2s 内不重复触发，
+     *   避免连续滑动导致重复请求 / 章节跳变 / 加载中再次切换。 */
+    private boolean chapterSwitching = false;
+
     private boolean gotoChapter(int idx) {
+        if (chapterSwitching) return false;
+        if (idx < 0 || idx >= chapterCount()) {
+            Toast.makeText(this, "已经是" + (idx < 0 ? "第一章" : "最后一章"),
+                    Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        chapterSwitching = true;
+        ui.postDelayed(new Runnable() {
+            public void run() { chapterSwitching = false; }
+        }, 1200);
         stopAuto();
         if (localDir != null) {
             if (idx < 0 || idx >= localChapters.size()) {
@@ -671,6 +705,10 @@ public class ReaderActivity extends Activity {
         saveProgressNow();
         loadOnline(idx, false);            // 切章从第 1 页开始
         return true;
+    }
+
+    private int chapterCount() {
+        return localDir != null ? localChapters.size() : uuids.size();
     }
 
     private void turnPage(int dir) {

@@ -2886,6 +2886,58 @@ public class MainActivity extends Activity implements Downloader.Listener {
         card.addView(rowConc);
         card.addView(Ui.divider(this, Ui.DIVIDER));
 
+        // ---- 【v3.2】图片下载并发（与章节并发独立）----
+        LinearLayout rowImgConc = Ui.horizontal(this);
+        rowImgConc.setGravity(Gravity.CENTER_VERTICAL);
+        rowImgConc.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        LinearLayout imgLeft = Ui.vertical(this);
+        imgLeft.addView(Ui.text(this, "图片并发数", 14, Ui.TEXT, false));
+        TextView imgHint = Ui.text(this, "单章内同时下载的图片数（1-16），与章节并发分开",
+                11, Ui.TEXT2, false);
+        imgHint.setPadding(0, Ui.dp(this, 3), 0, 0);
+        imgLeft.addView(imgHint);
+        rowImgConc.addView(imgLeft, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView imgConcVal = Ui.text(this,
+                String.valueOf(Prefs.concurrentImages(this)), 15, Ui.PRIMARY, true);
+        imgConcVal.setGravity(Gravity.CENTER);
+        imgConcVal.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        imgConcVal.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        LinearLayout.LayoutParams icvp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 42), ViewGroup.LayoutParams.WRAP_CONTENT);
+        icvp.rightMargin = Ui.dp(this, 6);
+        imgConcVal.setLayoutParams(icvp);
+        rowImgConc.addView(imgConcVal);
+
+        TextView imgMinus = Ui.text(this, "−", 17, Ui.PRIMARY, true);
+        imgMinus.setGravity(Gravity.CENTER);
+        imgMinus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        imgMinus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        imgMinus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int n = Math.max(1, Prefs.concurrentImages(MainActivity.this) - 1);
+                Prefs.setConcurrentImages(MainActivity.this, n);
+                imgConcVal.setText(String.valueOf(n));
+            }
+        });
+        rowImgConc.addView(imgMinus);
+
+        TextView imgPlus = Ui.text(this, "+", 17, Ui.PRIMARY, true);
+        imgPlus.setGravity(Gravity.CENTER);
+        imgPlus.setPadding(Ui.dp(this, 12), Ui.dp(this, 3), Ui.dp(this, 12), Ui.dp(this, 3));
+        imgPlus.setBackground(Ui.round(Color.parseColor("#F1F2F8"), 14, this));
+        imgPlus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int n = Math.min(16, Prefs.concurrentImages(MainActivity.this) + 1);
+                Prefs.setConcurrentImages(MainActivity.this, n);
+                imgConcVal.setText(String.valueOf(n));
+            }
+        });
+        rowImgConc.addView(imgPlus);
+        card.addView(rowImgConc);
+        card.addView(Ui.divider(this, Ui.DIVIDER));
+
         // ---- 【v1.7】自动重试策略 ----
         LinearLayout rowRetry = Ui.horizontal(this);
         rowRetry.setGravity(Gravity.CENTER_VERTICAL);

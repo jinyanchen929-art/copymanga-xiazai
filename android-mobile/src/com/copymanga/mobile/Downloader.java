@@ -417,12 +417,11 @@ public class Downloader {
         return chapterPool;
     }
 
-    /** 图片下载线程池（独立于章节池） */
+    /** 图片下载线程池（独立于章节池）
+     *  【v3.2】图片并发与章节并发彻底分离：不再用 concurrentDownloads*2 联动，
+     *   各自独立配置、独立生效。默认图片 6 / 章节 3。 */
     private synchronized ExecutorService imagePool() {
-        // 【v2.4】图片并发从 concurrentDownloads*3（默认 9）降到 *2（默认 6），
-        //   并把上限从 16 降到 10：同时在途请求更少，降低瞬时突发被风控的概率，
-        //   也给浏览页签的 API 请求让出带宽/连接预算。
-        int want = Math.max(3, Math.min(10, Prefs.concurrentDownloads(ctx) * 2));
+        int want = Prefs.concurrentImages(ctx);
         if (imgPool == null || imgPoolSize != want) {
             if (imgPool != null) imgPool.shutdown();
             final AtomicInteger seq = new AtomicInteger(1);
