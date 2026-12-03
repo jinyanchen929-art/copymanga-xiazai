@@ -593,6 +593,9 @@ public class Downloader {
             if (!queue.contains(t)) return false;      // 任务已被删除
             if (t.manualRetry) return false;            // 用户手动重试 → 立即接管
             if (t.paused) return false;                 // 【v1.9】暂停 → 放弃本次退避
+            // 【v3.0】网络恢复信号：外部把 nextRetryAt 清零 → 立即结束退避重试，
+            //   不再让用户干等最长 5 分钟（这是"后台下载中断"最主要的感知来源）。
+            if (t.nextRetryAt == 0) return true;
             try {
                 Thread.sleep(200);
             } catch (InterruptedException ie) {
@@ -601,6 +604,25 @@ public class Downloader {
             }
         }
         return true;
+    }
+
+    /**
+     * 【v3.0】网络恢复回调（由 DownloadService 的 ConnectivityReceiver 调用）。
+     *
+     * 把所有处于"重试中"的任务的 nextRetryAt 清零，sleepBackoff 检测到后立即返回，
+     * 任务随即从 .part 断点继续下载，不重头开始。
+     */
+    public void onNetworkRestored() {
+        synchronized (queue) {
+            for (Task t : queue) {
+                if (t.state != null && t.state.startsWith("重试中")) {
+                    t.nextRetryAt = 0;
+                    t.error = "网络已恢复，立即续传";
+                    notifyProgress(t);
+                }
+            }
+        }
+        notifyQueue();
     }
 
     /**

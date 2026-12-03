@@ -1,7 +1,12 @@
 package com.copymanga.mobile;
 
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -22,6 +27,40 @@ public class DownloadService extends Service {
     private PowerManager.WakeLock wakeLock;
     private boolean completionSent = false;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private boolean netReceiverRegistered = false;
+    private boolean wasOnline = true;
+
+    /**
+     * 【v3.0】网络状态监听（动态注册）。
+     *
+     * Android 8+ 不允许静态注册 CONNECTIVITY_ACTION，必须在前台服务里动态注册。
+     * 网络从"断开"恢复、或 WiFi↔移动数据切换时，立即打断退避等待并从 .part 续传。
+     */
+    private final BroadcastReceiver netReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent intent) {
+            if (!ConnectivityManager.CONNECTIVITY_ACTION.equals(intent.getAction())) return;
+            boolean online = isOnline(c);
+            if (online && !wasOnline) {
+                android.util.Log.i("CopyManga", "network restored → resume downloads");
+                if (downloader != null) downloader.onNetworkRestored();
+                updateNotification();
+            }
+            wasOnline = online;
+        }
+    };
+
+    private static boolean isOnline(Context c) {
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected();
+        } catch (Exception e) {
+            return false;
+        }
+    }
     private final Runnable wakeRenew = new Runnable() {
         public void run() {
             renewWakeLock();
@@ -47,6 +86,15 @@ public class DownloadService extends Service {
         downloader = Downloader.get(this);
         downloader.addListener(listener);
         acquireWakeLock();
+        // 【v3.0】动态注册网络监听（前台服务生命周期内有效）
+        try {
+            registerReceiver(netReceiver,
+                    new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
+            netReceiverRegistered = true;
+            wasOnline = isOnline(this);
+        } catch (Exception e) {
+            android.util.Log.i("CopyManga", "net receiver register failed: " + e.getMessage());
+        }
     }
 
     @Override
@@ -171,6 +219,10 @@ public class DownloadService extends Service {
     public void onDestroy() {
         ui.removeCallbacks(wakeRenew);
         if (downloader != null) downloader.removeListener(listener);
+        if (netReceiverRegistered) {
+            try { unregisterReceiver(netReceiver); } catch (Exception ignored) {}
+            netReceiverRegistered = false;
+        }
         releaseWakeLock();
         if (notifier != null) notifier.cancel(DownloadNotifier.NOTIF_ID);
         super.onDestroy();
