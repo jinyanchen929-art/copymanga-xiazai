@@ -188,6 +188,32 @@ public class Api {
     public static String last210Message() { return LAST_210_MESSAGE; }
     public static int last210WaitSec() { return LAST_210_WAIT_SEC; }
 
+    /**
+     * 【v3.3】风控状态动态清除。
+     *
+     * 旧实现只在进程重启时靠静态变量归零来"自愈"——用户实测：
+     * copy4000 触发 210 中断下载后，退出重进就恢复了。
+     * 根因：请求成功时只清 FAIL_STREAK，没清 LAST_210_AT / MESSAGE / WAIT_SEC，
+     * 于是 5 分钟内所有任务的重试退避都被拉长到风控冷却时长，表现为"卡住"。
+     *
+     * 现在：任何一次请求成功即说明风控已解除，立即清零这些状态，
+     * 并通知 Downloader 复活因风控而耗尽/正在长退避的任务。
+     * 开销：每次成功请求仅三次赋值 + 一次回调，无轮询、无新线程。
+     */
+    private static volatile Runnable riskClearCallback = null;
+
+    public static void setRiskClearCallback(Runnable cb) { riskClearCallback = cb; }
+
+    public static void clearRiskState() {
+        LAST_210_AT = 0;
+        LAST_210_MESSAGE = "";
+        LAST_210_WAIT_SEC = -1;
+        Runnable cb = riskClearCallback;
+        if (cb != null) {
+            try { cb.run(); } catch (Exception ignored) {}
+        }
+    }
+
     /** 最近一次 210 是否为「作品已下架/合并」（这类重试无用） */
     public static boolean is210OffShelf() {
         String m = LAST_210_MESSAGE;
@@ -694,6 +720,8 @@ public class Api {
             try {
                 JSONObject r = requestOnce(baseUrl, path);
                 FAIL_STREAK.set(0);
+                // 【v3.3】请求成功 = 风控已解除 → 动态清零，不再需要重启 App
+                clearRiskState();
                 return r;
             } catch (ApiError ae) {
                 last = ae;

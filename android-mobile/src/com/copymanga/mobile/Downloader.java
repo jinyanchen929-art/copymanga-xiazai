@@ -62,6 +62,8 @@ public class Downloader {
         public volatile boolean manualRetry = false;
         /** 【v1.9】用户暂停标记：暂停后调度跳过，运行中的任务在检查点让出 */
         public volatile boolean paused = false;
+        /** 【v3.3】该任务是否因 210 风控而失败（用于风控解除后自动复活） */
+        public volatile boolean riskFailed = false;
         public String key() { return pathWord + "|" + chapterUuid; }
     }
 
@@ -123,6 +125,46 @@ public class Downloader {
 
     private Downloader(Context c) {
         this.ctx = c.getApplicationContext();
+        // 【v3.3】风控解除回调：任何请求成功后 Api 会调用这里，
+        //   把因 210 而卡在长退避 / 重试耗尽的任务立即恢复调度。
+        Api.setRiskClearCallback(new Runnable() {
+            public void run() { reviveRiskTasks(); }
+        });
+    }
+
+    /**
+     * 【v3.3】风控解除后自动复活被它卡住的任务。
+     *
+     * 只处理 error 里明确标记"风控"的任务——真正的失败（作品下架、404、
+     * 网络错误）不会复活，避免无限重试。
+     *
+     * 两种卡住状态：
+     *  - "重试中 N/M"：nextRetryAt 被设成风控建议的秒数，清零让 sleepBackoff 立即返回；
+     *  - "重试耗尽"：重置 retryCount 与状态，重新参与调度。
+     */
+    private void reviveRiskTasks() {
+        synchronized (queue) {
+            for (Task t : queue) {
+                if (!t.paused) continue;
+                // 【v3.3】优先用显式标记；兼容旧状态用 error 文本兜底
+                boolean risk = t.riskFailed
+                        || (t.error != null && t.error.contains("风控"));
+                if (!risk) continue;
+                if ("重试中".equals(t.state)) {
+                    t.nextRetryAt = 0;
+                    notifyProgressThrottled(t);
+                } else if ("重试耗尽".equals(t.state) || "出错".equals(t.state)) {
+                    t.state = "等待重试";
+                    t.retryCount = 0;
+                    t.nextRetryAt = 0;
+                    t.percent = 0;
+                    t.error = "";
+                    t.riskFailed = false;
+                    notifyProgressThrottled(t);
+                }
+            }
+        }
+        notifyQueue();
     }
 
     public static synchronized Downloader get(Context c) {
@@ -525,6 +567,7 @@ public class Downloader {
             // 【v2.3 防210】命中 IP 级风控：退避至少覆盖服务端建议的冷却时长，
             //   避免冷却期内反复重试继续撞墙（这是 210 越 retry 越封的主因）。
             if (Api.isRiskLimited()) {
+                t.riskFailed = true;        // 【v3.3】显式标记，风控解除后可精准复活
                 int cool = Api.last210WaitSec();
                 if (cool > 0) {
                     delay = Math.max(delay, (long) cool * 1000L + 2000L);
@@ -827,6 +870,7 @@ public class Downloader {
             t.state = "已完成";
             // 真正完成时才置 100%（下载过程中最多 99%，避免"瞬间跳满"）
             t.percent = 100;
+            t.riskFailed = false;       // 【v3.3】成功即清风控标记
             notifyProgress(t);
             notifyQueue();
             return true;
