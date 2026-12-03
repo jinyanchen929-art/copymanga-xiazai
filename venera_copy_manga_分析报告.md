@@ -353,3 +353,42 @@ results.api = [["api.copy202601.com"], ["api.copy202601.com"]]
 2. **未做**：大陆线路（region=1）+ `marketing.aiacgn.com` 换 `request_id`。
    海外线路少一次请求，暂不需要。
 3. 建议：把"线路数据完整性"做成**定期自检**（启动/24h），把实测可用线路缓存到 Prefs。
+
+---
+
+## 附录：官方 APK 认证机制逆向与本项目落地（v3.1）
+
+### 官方 App（copymanga 3.1.1）的认证分层
+
+| 层 | 字段 | 作用 |
+|---|---|---|
+| 传输 | `X-Auth-Signature` + `X-Auth-Timestamp` | HMAC-SHA256(时间戳)，防重放/伪造（与 Venera 同款） |
+| 设备 | `deviceInfo` / `pseudoID` / `umString` | 设备画像 |
+| **身份** | **`buildSignature`** | **运行时读取自身 APK 签名证书摘要**，证明"我是正版构建" |
+| 会话 | `authorization: Token …` | 登录态 |
+| 网络 | `request_id` + `/api/v3/system/network2` | 国内线路换票 + 动态线路下发 |
+
+**关键发现**：官方证书指纹（SHA1 `73493C45…`）**未硬编码**在 `libapp.so`（命中 0 处），
+说明它不是共享密钥，而是"各自报各自的证书"——任何客户端都能读自己的证书上报。
+
+### 实测：build-signature 不是放行硬门槛
+
+3 个域名 × 4 组头（无 / 我方证书 / 驼峰头名 / 官方证书）→ **响应完全一致**（均 200、数据相同）。
+说明该头是服务端打分/灰度的**软信号**，不是接口准入条件。
+
+### 本项目落地（诚实自证，不冒充官方）
+
+新增 `ClientIdentity.java`：
+- 运行时读取**本机 APK 签名证书 SHA-1**（Android 9+ 用 `GET_SIGNING_CERTIFICATES`）
+- 稳定 `clientId`（持久化）——与"每次请求换设备指纹"方向相反，
+  让服务端看到"同一个客户端"而非成千上万一次性身份
+- 每请求 `nonce` + 毫秒时间戳
+- `build-signature` / `x-client-id` / `x-client-nonce` / `x-client-ts` 四个头
+- App 分支把 `|clientId|nonce` **纳入 HMAC 覆盖范围** → 时间窗 + 身份绑定 + 防重放
+
+设置项三档：关闭 / 基础 / 完整（默认完整）。
+
+### 能力边界（诚实结论）
+
+身份认证能降低被判定为爬虫的概率，但**无法消除 IP 级 210**——
+后者只能靠换出口 IP（切 WiFi/移动数据、开代理），App 内无法做到。
