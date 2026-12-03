@@ -474,6 +474,19 @@ public class Prefs {
         sp(c).edit().putString(key, value).apply();
     }
 
+    /** 【v3.1】整数型原始读写（身份认证模式等） */
+    public static int rawInt(Context c, String key, int def) {
+        try {
+            return sp(c).getInt(key, def);
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    public static void putRawInt(Context c, String key, int v) {
+        sp(c).edit().putInt(key, v).apply();
+    }
+
     // ---------- 排行榜：上次可用的镜像站（加速二次加载） ----------
     public static int rankHost(Context c) {
         return sp(c).getInt("rank_host", 0);

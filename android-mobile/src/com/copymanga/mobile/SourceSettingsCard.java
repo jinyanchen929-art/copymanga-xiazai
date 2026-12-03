@@ -110,6 +110,10 @@ public class SourceSettingsCard {
         card.addView(buildApiAddressRow());
         card.addView(fullDivider());
 
+        // ---- 【v3.1】客户端身份认证 ----
+        card.addView(buildClientAuthRow());
+        card.addView(thickDivider());
+
         // ---- 设备信息 ----
         card.addView(buildClearDeviceRow());
         card.addView(thickDivider());
@@ -388,6 +392,65 @@ public class SourceSettingsCard {
             }
         });
         row.addView(sw);
+        return row;
+    }
+
+    /**
+     * 【v3.1】客户端身份认证模式选择。
+     *
+     * 关闭   —— 不发送任何身份头（完全裸请求）
+     * 基础   —— build-signature（我方 APK 签名证书 SHA-1）+ x-client-id
+     * 完整   —— 基础 + x-client-nonce / x-client-ts，且把 client-id+nonce 纳入 HMAC 签名
+     */
+    private View buildClientAuthRow() {
+        LinearLayout row = Ui.horizontal(c);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dp(c, 10), 0, Ui.dp(c, 10));
+
+        LinearLayout left = Ui.vertical(c);
+        left.addView(Ui.text(c, "身份认证", 14, Ui.TEXT, false));
+        TextView sub = Ui.text(c, "携带本机 APK 签名证书摘要自证身份（官方 App 同款机制）",
+                11.5f, Ui.TEXT2, false);
+        sub.setPadding(0, Ui.dp(c, 3), 0, 0);
+        left.addView(sub);
+        row.addView(left, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final String[] names = {"关闭", "基础", "完整"};
+        final int[] vals = {ClientIdentity.MODE_OFF, ClientIdentity.MODE_BASIC,
+                ClientIdentity.MODE_FULL};
+        int cur = ClientIdentity.mode(c);
+        final TextView[] chips = new TextView[3];
+        LinearLayout box = Ui.horizontal(c);
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            boolean on = vals[i] == cur;
+            TextView t = Ui.text(c, names[i], 12.5f, on ? Color.WHITE : Ui.TEXT2, on);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 6));
+            t.setBackground(on ? Ui.round(Ui.PRIMARY, 12, c)
+                    : Ui.round(Color.parseColor("#F0F0F5"), 12, c));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = Ui.dp(c, 5);
+            chips[i] = t;
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    ClientIdentity.setMode(c, vals[idx]);
+                    for (int k = 0; k < chips.length; k++) {
+                        boolean sel = (k == idx);
+                        chips[k].setTextColor(sel ? Color.WHITE : Ui.TEXT2);
+                        chips[k].setBackground(sel ? Ui.round(Ui.PRIMARY, 12, c)
+                                : Ui.round(Color.parseColor("#F0F0F5"), 12, c));
+                    }
+                    cb.onSettingChanged();
+                    android.widget.Toast.makeText(c,
+                            "身份认证：" + names[idx], android.widget.Toast.LENGTH_SHORT).show();
+                }
+            });
+            box.addView(t, lp);
+        }
+        row.addView(box);
         return row;
     }
 

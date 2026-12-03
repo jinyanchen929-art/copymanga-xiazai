@@ -590,6 +590,8 @@ public class Api {
             c.setRequestProperty("region", region == null || region.isEmpty() ? "1" : region);
             // 【v2.7】登录态：Web 接口同样靠这个头识别账号（收藏/书架等）
             c.setRequestProperty("authorization", token.isEmpty() ? "Token" : "Token " + token);
+            // 【v3.1】客户端身份认证（Web 线路同样携带）
+            applyClientIdentity(c, null);
             return;
         }
         // ---- App API：Venera 风格签名 ----
@@ -622,7 +624,52 @@ public class Api {
         c.setRequestProperty("authorization", token.isEmpty() ? "Token" : "Token " + token);
         c.setRequestProperty("umstring", UMSTRING);
         c.setRequestProperty("x-auth-timestamp", tsStr);
-        c.setRequestProperty("x-auth-signature", hmacSignature(tsStr));
+        // 【v3.1】身份认证：完整模式下把「客户端ID + nonce」一起纳入 HMAC 覆盖范围，
+        //   使签名同时具备 时间窗 + 身份绑定 + 防重放 三重约束。
+        String nonce = authNonce();
+        String cid = ctx == null ? "" : ClientIdentity.clientId(ctx);
+        String signPayload = tsStr + (nonce.isEmpty() ? "" : "|" + cid + "|" + nonce);
+        c.setRequestProperty("x-auth-signature", hmacSignature(signPayload));
+        // 身份头（build-signature = 本机 APK 签名证书 SHA-1，与官方 App 同构）
+        applyClientIdentity(c, nonce);
+    }
+
+    // ---------------------------------------------------------------- 客户端身份认证（v3.1）
+
+    /** 完整模式才生成 nonce（参与签名，需与签名保持一致） */
+    private String authNonce() {
+        if (ctx == null) return "";
+        if (ClientIdentity.mode(ctx) != ClientIdentity.MODE_FULL) return "";
+        return ClientIdentity.nonce();
+    }
+
+    /**
+     * 【v3.1】附加客户端身份头。
+     *
+     * - build-signature：本机 APK 签名证书 SHA-1（运行时从 PackageManager 读取）
+     *   —— 与官方 App 的 buildSignature 机制完全同构，但携带的是**我们自己的**证书，
+     *      不冒充官方。
+     * - x-client-id：稳定客户端标识（首次生成后持久化）
+     * - x-client-nonce / x-client-ts：随机数 + 毫秒时间戳（防重放）
+     */
+    private void applyClientIdentity(HttpURLConnection c, String nonce) {
+        if (ctx == null) return;
+        int m = ClientIdentity.mode(ctx);
+        if (m == ClientIdentity.MODE_OFF) return;
+        try {
+            String cert = ClientIdentity.certSha1(ctx);
+            String cid = ClientIdentity.clientId(ctx);
+            c.setRequestProperty("build-signature", cert);
+            c.setRequestProperty("x-client-id", cid);
+            if (m == ClientIdentity.MODE_FULL && nonce != null && !nonce.isEmpty()) {
+                c.setRequestProperty("x-client-nonce", nonce);
+                c.setRequestProperty("x-client-ts", ClientIdentity.timestampMs());
+            }
+            android.util.Log.i("CopyManga", "client identity mode=" + m
+                    + " cert=" + (cert.length() > 12 ? cert.substring(0, 12) + "…" : cert)
+                    + " id=" + cid);
+        } catch (Exception ignored) {
+        }
     }
 
     /** 请求一次（带限流与重试）。maxRetry=0 表示不重试。 */
