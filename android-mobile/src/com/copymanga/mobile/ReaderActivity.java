@@ -134,7 +134,11 @@ public class ReaderActivity extends Activity {
         // ---------- 翻页模式 ----------
         pager = new PagerView(this);
         pager.setOnPageListener(new PagerView.OnPageListener() {
-            public void onPageChanged(int index, int total) { updateIndicator(index, total); }
+            public void onPageChanged(int index, int total) {
+                updateIndicator(index, total);
+                // 【v2.3】翻页即时落盘进度；applyMode 内的 setPages/setCurrent 由 applyingMode 屏蔽
+                if (!applyingMode) saveProgressNow();
+            }
 
             public void onTapArea(int area) {
                 if (area == 1) { toggleBars(); return; }
@@ -401,26 +405,33 @@ public class ReaderActivity extends Activity {
 
     /** 切章节后要从第 1 页重新开始 */
     private boolean resetPage = false;
+    /** 【v2.3】applyMode 内部会触发 onPageChanged，需屏蔽以免恢复前把真实页码覆盖为 0 */
+    private boolean applyingMode = false;
 
     private void applyMode() {
         if (pager == null || modeBtn == null) return;
-        boolean pagerMode = (mode == MODE_PAGER);
-        // 切模式时保留当前页；切章节时回到第 1 页
-        int keep = (resetPage || currentUrls.isEmpty()) ? 0 : currentPage();
-        resetPage = false;
-        pager.setVisibility(pagerMode ? View.VISIBLE : View.GONE);
-        scrollList.setVisibility(pagerMode ? View.GONE : View.VISIBLE);
-        pager.setRtl(rtl);
-        modeBtn.setText(pagerMode ? "翻页" : "滚动");
-        if (pagerMode) {
-            pager.setPages(currentUrls);
-            if (keep > 0) pager.setCurrent(keep, false);
-        } else {
-            scrollAdapter.setUrls(currentUrls);
-            if (keep > 0) scrollList.setSelection(keep);
+        applyingMode = true;
+        try {
+            boolean pagerMode = (mode == MODE_PAGER);
+            // 切模式时保留当前页；切章节时回到第 1 页
+            int keep = (resetPage || currentUrls.isEmpty()) ? 0 : currentPage();
+            resetPage = false;
+            pager.setVisibility(pagerMode ? View.VISIBLE : View.GONE);
+            scrollList.setVisibility(pagerMode ? View.GONE : View.VISIBLE);
+            pager.setRtl(rtl);
+            modeBtn.setText(pagerMode ? "翻页" : "滚动");
+            if (pagerMode) {
+                pager.setPages(currentUrls);
+                if (keep > 0) pager.setCurrent(keep, false);
+            } else {
+                scrollAdapter.setUrls(currentUrls);
+                if (keep > 0) scrollList.setSelection(keep);
+            }
+            updateIndicator(pagerMode ? pager.getCurrent() : scrollList.getFirstVisiblePosition(),
+                    currentUrls.size());
+        } finally {
+            applyingMode = false;
         }
-        updateIndicator(pagerMode ? pager.getCurrent() : scrollList.getFirstVisiblePosition(),
-                currentUrls.size());
     }
 
     private void cycleMode() {
@@ -540,8 +551,12 @@ public class ReaderActivity extends Activity {
                             currentUrls = urls;
                             applyMode();
                             if (subTitleView != null) subTitleView.setText(chName + " · " + urls.size() + " 页");
-                            if (restore) restoreProgress(chName, urls.size());
-                            recordHistory(chName, 0, urls.size());
+                            // 【v2.3】R6/R7：用真实恢复页码落盘，禁止写死 0 覆盖翻页后的进度
+                            int page = restore ? restoreProgress(chName, urls.size())
+                                    : restoredPage(chName, urls.size());
+                            Prefs.saveProgress(ReaderActivity.this, comicName, chName,
+                                    page, urls.size(), readSource());
+                            recordHistory(chName, page, urls.size());
                             restartAuto();
                         }
                     });
@@ -605,8 +620,12 @@ public class ReaderActivity extends Activity {
                                 Toast.makeText(ReaderActivity.this, "本地没有图片", Toast.LENGTH_SHORT).show();
                                 showRetryOverlay("本章本地没有图片");
                             }
-                            if (restore) restoreProgress(chName, urls.size());
-                            recordHistory(chName, 0, urls.size());
+                            // 【v2.3】R6/R7：用真实恢复页码落盘，禁止写死 0 覆盖翻页后的进度
+                            int page = restore ? restoreProgress(chName, urls.size())
+                                    : restoredPage(chName, urls.size());
+                            Prefs.saveProgress(ReaderActivity.this, comicName, chName,
+                                    page, urls.size(), readSource());
+                            recordHistory(chName, page, urls.size());
                             restartAuto();
                         }
                     });
@@ -809,7 +828,7 @@ public class ReaderActivity extends Activity {
 
     /** 【v1.8】阅读来源：本地阅读(localDir 非空) → local，否则在线 → online */
     private String readSource() {
-        return (localDir != null && !localDir.isEmpty()) ? "local" : "online";
+        return (localDir != null && !localDir.isEmpty()) ? Prefs.SRC_LOCAL : Prefs.SRC_ONLINE;
     }
 
     private void saveProgressNow() {
@@ -832,19 +851,27 @@ public class ReaderActivity extends Activity {
         }
     }
 
-    private void restoreProgress(String chapter, int total) {
-        if (comicName.isEmpty() || chapter == null || total <= 0) return;
-        int page = Math.min(Prefs.progressPage(this, comicName, chapter, readSource()), total - 1);
+    /** 【v2.3】按当前 readSource() 读取真实恢复页码（0 基，钳制到 [0, total-1]） */
+    private int restoredPage(String chapter, int total) {
+        if (comicName.isEmpty() || chapter == null || chapter.isEmpty() || total <= 0) return 0;
+        int page = Prefs.progressPage(this, comicName, chapter, readSource());
+        return Math.max(0, Math.min(page, total - 1));
+    }
+
+    /** 【v2.3】同步定位恢复页，并返回真实页码供落盘（不再让回调写死 0） */
+    private int restoreProgress(String chapter, int total) {
+        final int page = restoredPage(chapter, total);
         if (page > 0) {
-            final int p = page;
             ui.post(new Runnable() {
                 public void run() {
-                    if (mode == MODE_PAGER) pager.setCurrent(p, false);
-                    else scrollList.setSelection(p);
-                    updateIndicator(p, currentUrls.size());
+                    if (destroyed) return;
+                    if (mode == MODE_PAGER) pager.setCurrent(page, false);
+                    else scrollList.setSelection(page);
+                    updateIndicator(page, currentUrls.size());
                 }
             });
         }
+        return page;
     }
 
     // ================================================================ 工具栏

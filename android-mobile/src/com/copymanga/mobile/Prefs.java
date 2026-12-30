@@ -359,6 +359,11 @@ public class Prefs {
         return "online_favs:" + (account == null ? "" : account);
     }
 
+    /** 【v2.3】云端阅读记录缓存 key（按账号隔离，与 online_favs 同款） */
+    public static String onlineReadHistoryKey(String account) {
+        return "online_read_history:" + (account == null ? "" : account);
+    }
+
     /** 【v1.8】下载队列持久化 key */
     public static final String DOWNLOAD_QUEUE_KEY = "dl_queue";
 

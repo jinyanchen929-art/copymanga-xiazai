@@ -112,6 +112,15 @@ public class MainActivity extends Activity implements Downloader.Listener {
     private TextView favEmpty, histEmpty;
     private final List<Api.Comic> favItems = new ArrayList<>();
     private final List<LocalStore.Hist> histItems = new ArrayList<>();
+    // 【v2.3】阅读记录页二级切换：0=在线（默认） 1=本地
+    private int histSrcTab = 0;
+    private LinearLayout histBar;
+    private final List<TextView> histSegViews = new ArrayList<>();
+    private TextView histRefresh;
+    private ListView onlineHistList;
+    private OnlineHistAdapter onlineHistAdapter;
+    private TextView onlineHistEmpty;
+    private final List<ReadHistoryStore.OnlineReadItem> onlineHistItems = new ArrayList<>();
     // 【v2.0】更新检测：状态条 + 勾选更新集合
     private TextView updateStatus;
     private final java.util.Set<String> updateSelected = new java.util.HashSet<String>();
@@ -161,6 +170,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
         // 【v1.8】已登录：启动时后台拉取服务端收藏，合并进书架
         if (Prefs.loggedIn(this)) {
             new SyncApi(getApplicationContext()).fetchCollectComics(null);
+            // 【v2.3】已登录：启动时后台拉取账号云端阅读记录
+            new HistorySyncApi(getApplicationContext()).fetchBrowseComics(null);
         }
     }
 
@@ -1602,6 +1613,46 @@ public class MainActivity extends Activity implements Downloader.Listener {
         }
         page.addView(seg);
 
+        // 【v2.3】阅读记录二级切换：在线 / 本地 + 刷新（登录入口）按钮，仅 libTab=2 显示
+        histBar = Ui.horizontal(this);
+        histBar.setBackgroundColor(Ui.CARD);
+        histBar.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), Ui.dp(this, 8));
+        histSegViews.clear();
+        String[] histNames = {"在线", "本地"};
+        for (int i = 0; i < histNames.length; i++) {
+            final int hs = i;
+            TextView t = Ui.text(this, histNames[i], 12.5f, Ui.TEXT2, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = Ui.dp(this, 3);
+            lp.rightMargin = Ui.dp(this, 3);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { selectHistSrcTab(hs); }
+            });
+            histBar.addView(t);
+            histSegViews.add(t);
+        }
+        histRefresh = Ui.text(this, "⟳ 刷新", 12.5f, Ui.PRIMARY, true);
+        histRefresh.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
+        histRefresh.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (Prefs.loggedIn(MainActivity.this)) refreshOnlineHistory(true);
+                else showLoginDialog();
+            }
+        });
+        histBar.addView(histRefresh);
+        if (!histSegViews.isEmpty()) {
+            TextView on = histSegViews.get(histSrcTab);
+            on.setTextColor(Ui.PRIMARY);
+            on.setTypeface(null, android.graphics.Typeface.BOLD);
+            on.setBackground(Ui.round(Color.parseColor("#EEE9FF"), 14, this));
+        }
+        histBar.setVisibility(View.GONE);
+        page.addView(histBar);
+
         FrameLayout box = new FrameLayout(this);
 
         // ---- 已下载 ----
@@ -1648,6 +1699,21 @@ public class MainActivity extends Activity implements Downloader.Listener {
         box.addView(histList, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // ---- 阅读记录：在线（账号云端） ----
+        onlineHistAdapter = new OnlineHistAdapter();
+        onlineHistList = new ListView(this);
+        onlineHistList.setDivider(null);
+        onlineHistList.setDividerHeight(Ui.dp(this, 1));
+        onlineHistEmpty = Ui.text(this, "登录后查看账号阅读记录", 13, Ui.TEXT2, false);
+        onlineHistEmpty.setGravity(Gravity.CENTER);
+        onlineHistEmpty.setPadding(0, Ui.dp(this, 40), 0, 0);
+        onlineHistList.addFooterView(onlineHistEmpty, null, false);
+        onlineHistList.setAdapter(onlineHistAdapter);
+        onlineHistList.setBackgroundColor(Ui.BG);
+        onlineHistList.setVisibility(View.GONE);
+        box.addView(onlineHistList, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         page.addView(box, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -1665,16 +1731,95 @@ public class MainActivity extends Activity implements Downloader.Listener {
                     : android.graphics.Typeface.NORMAL);
             t.setBackground(on ? Ui.round(Color.parseColor("#EEE9FF"), 14, this) : null);
         }
+        if (histBar != null) histBar.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
         if (libList != null) libList.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
         if (favList != null) favList.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
-        if (histList != null) histList.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
         refreshLibTab();
     }
 
     private void refreshLibTab() {
         if (libTab == 0) loadLibrary();
         else if (libTab == 1) loadFavs();
-        else loadHistory();
+        else refreshHistoryTab();
+    }
+
+    /** 【v2.3】阅读记录二级切换：0=在线（默认），1=本地 */
+    private void selectHistSrcTab(int s) {
+        histSrcTab = s;
+        for (int i = 0; i < histSegViews.size(); i++) {
+            boolean on = i == s;
+            TextView t = histSegViews.get(i);
+            t.setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
+            t.setTypeface(null, on ? android.graphics.Typeface.BOLD
+                    : android.graphics.Typeface.NORMAL);
+            t.setBackground(on ? Ui.round(Color.parseColor("#EEE9FF"), 14, this) : null);
+        }
+        refreshHistoryTab();
+    }
+
+    /** 【v2.3】阅读记录页按二级来源分流，未登录点在线仅显示引导零网络请求 */
+    private void refreshHistoryTab() {
+        if (histBar != null) histBar.setVisibility(View.VISIBLE);
+        if (histSrcTab == 0) {
+            if (onlineHistList != null) onlineHistList.setVisibility(View.VISIBLE);
+            if (histList != null) histList.setVisibility(View.GONE);
+            histRefresh.setText(Prefs.loggedIn(this) ? "⟳ 刷新" : "登录");
+            onlineHistEmpty.setOnClickListener(Prefs.loggedIn(this) ? null
+                    : new View.OnClickListener() {
+                        public void onClick(View v) { showLoginDialog(); }
+                    });
+            if (!Prefs.loggedIn(this)) {
+                onlineHistItems.clear();
+                onlineHistAdapter.notifyDataSetChanged();
+                onlineHistEmpty.setText("登录后查看账号阅读记录\n点击下方按钮登录账号");
+                return;
+            }
+            // 先渲染按账号隔离的缓存，秒开后再静默刷新
+            onlineHistItems.clear();
+            onlineHistItems.addAll(ReadHistoryStore.load(this, Prefs.userName(this)));
+            onlineHistAdapter.notifyDataSetChanged();
+            onlineHistEmpty.setText(onlineHistItems.isEmpty()
+                    ? "暂无在线阅读记录\n登录后在线阅读的漫画会自动同步" : "");
+            refreshOnlineHistory(false);
+        } else {
+            if (onlineHistList != null) onlineHistList.setVisibility(View.GONE);
+            if (histList != null) histList.setVisibility(View.VISIBLE);
+            loadHistory();
+        }
+    }
+
+    /** 【v2.3】拉取账号云端阅读记录；force=true 绕过 30s 节流（手动刷新 / 登录成功） */
+    private void refreshOnlineHistory(boolean force) {
+        if (!Prefs.loggedIn(this)) return;
+        new HistorySyncApi(getApplicationContext()).fetchBrowseComics(
+                new HistorySyncApi.Callback<List<ReadHistoryStore.OnlineReadItem>>() {
+            public void onSuccess(List<ReadHistoryStore.OnlineReadItem> data) {
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        if (curTab != 4 || libTab != 2 || histSrcTab != 0) return;
+                        onlineHistItems.clear();
+                        if (data != null) onlineHistItems.addAll(data);
+                        onlineHistAdapter.notifyDataSetChanged();
+                        onlineHistEmpty.setText(onlineHistItems.isEmpty()
+                                ? "暂无在线阅读记录\n登录后在线阅读的漫画会自动同步" : "");
+                    }
+                });
+            }
+            public void onFailure(String msg) {
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        if (curTab != 4 || libTab != 2 || histSrcTab != 0) return;
+                        if (msg != null && (msg.contains("401") || msg.contains("登录已失效"))) {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+                            onlineHistItems.clear();
+                            onlineHistAdapter.notifyDataSetChanged();
+                            onlineHistEmpty.setText("登录后查看账号阅读记录\n点击下方按钮登录账号");
+                        }
+                        // 其它失败：保留缓存，静默降级
+                    }
+                });
+            }
+        }, force);
     }
 
     /** 两列封面墙（已下载 / 收藏共用视觉） */
@@ -1913,19 +2058,20 @@ public class MainActivity extends Activity implements Downloader.Listener {
         }
     }
 
-    // ---------------- 阅读记录（本地） ----------------
+    // ---------------- 阅读记录（本地 source=local） ----------------
 
     private void loadHistory() {
         histItems.clear();
-        // 【v1.8】按 (漫画 + 来源) 去重：同一本书在线/本地各保留一条，互不覆盖
+        // 【v2.3】本地 tab 仅展示 source=local；source=online 走云端 tab，二者不重复
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (LocalStore.Hist h : LocalStore.history(this)) {
-            String key = h.comic + "|" + (h.source == null ? "local" : h.source);
+            if (!Prefs.SRC_LOCAL.equals(h.source)) continue;
+            String key = h.comic + "|" + h.source;
             if (seen.add(key)) histItems.add(h);
         }
         histAdapter.notifyDataSetChanged();
         histEmpty.setText(histItems.isEmpty()
-                ? "还没有阅读记录\n打开任意章节后会自动记录" : "");
+                ? "还没有本地阅读记录\n打开已下载漫画后会自动记录" : "");
     }
 
     class HistAdapter extends BaseAdapter {
@@ -2031,6 +2177,66 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 }
             });
             return cv;
+        }
+    }
+
+    /** 【v2.3】云端阅读记录适配器（封面 + 漫画名 + 最近阅读章节），点击按 pathWord 进详情页定位章节 */
+    class OnlineHistAdapter extends BaseAdapter {
+        public int getCount() { return onlineHistItems.size(); }
+        public Object getItem(int i) { return onlineHistItems.get(i); }
+        public long getItemId(int i) { return i; }
+
+        public View getView(int pos, View cv, ViewGroup parent) {
+            LinearLayout row = Ui.horizontal(MainActivity.this);
+            row.setPadding(Ui.dp(MainActivity.this, 14), Ui.dp(MainActivity.this, 10),
+                    Ui.dp(MainActivity.this, 14), Ui.dp(MainActivity.this, 10));
+            row.setBackgroundColor(Ui.CARD);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            ImageView cover = new ImageView(MainActivity.this);
+            cover.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(MainActivity.this, 46),
+                    Ui.dp(MainActivity.this, 62)));
+            cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            cover.setBackgroundResource(R.drawable.cover_bg);
+            row.addView(cover);
+
+            LinearLayout info = Ui.vertical(MainActivity.this);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            ilp.leftMargin = Ui.dp(MainActivity.this, 12);
+            info.setLayoutParams(ilp);
+            TextView name = Ui.text(MainActivity.this, "", 14, Ui.TEXT, true);
+            name.setMaxLines(1);
+            TextView ch = Ui.text(MainActivity.this, "", 12, Ui.TEXT2, false);
+            ch.setPadding(0, Ui.dp(MainActivity.this, 5), 0, 0);
+            ch.setMaxLines(1);
+            info.addView(name);
+            info.addView(ch);
+            row.addView(info);
+
+            TextView tag = Ui.text(MainActivity.this, "云端", 11, Ui.PRIMARY, true);
+            tag.setPadding(Ui.dp(MainActivity.this, 8), 0, 0, 0);
+            row.addView(tag);
+
+            final ReadHistoryStore.OnlineReadItem item = onlineHistItems.get(pos);
+            ImgLoader.load(item.cover, cover);
+            name.setText(item.name);
+            String last = (item.lastChapterName == null || item.lastChapterName.isEmpty())
+                    ? "未知章节" : item.lastChapterName;
+            ch.setText("最近阅读：" + last);
+            row.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { openOnlineItem(item); }
+            });
+            return row;
+        }
+
+        private void openOnlineItem(ReadHistoryStore.OnlineReadItem item) {
+            Api.Comic cm = new Api.Comic();
+            cm.name = item.name;
+            cm.pathWord = item.pathWord;
+            cm.cover = item.cover;
+            cm.author = item.author;
+            cm.status = item.status;
+            openOnlineDetail(cm, item.lastChapterId, item.lastChapterName);
         }
     }
 
@@ -2240,11 +2446,15 @@ public class MainActivity extends Activity implements Downloader.Listener {
                             }
                         }
                         if (!it.chapters.isEmpty()) {
-                            String last = Prefs.lastChapter(MainActivity.this, it.comic);
+                            // 【v2.3】R5：已下载=本地漫画，续读显式读 SRC_LOCAL
+                            String last = Prefs.lastChapter(MainActivity.this, it.comic,
+                                    Prefs.SRC_LOCAL);
                             if (!last.isEmpty() && it.chapters.contains(last)) {
                                 it.lastChapter = last;
-                                it.lastPage = Prefs.progressPage(MainActivity.this, it.comic, last);
-                                it.lastTotal = Prefs.progressTotal(MainActivity.this, it.comic, last);
+                                it.lastPage = Prefs.progressPage(MainActivity.this, it.comic,
+                                        last, Prefs.SRC_LOCAL);
+                                it.lastTotal = Prefs.progressTotal(MainActivity.this, it.comic,
+                                        last, Prefs.SRC_LOCAL);
                             }
                             items.add(it);
                         }
@@ -2396,8 +2606,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
                     public void onClick(android.content.DialogInterface d, int w) {
                         String acct = Prefs.userName(MainActivity.this);
                         Prefs.logout(MainActivity.this);
-                        // 【v1.8】登出：只清在线收藏缓存，本地收藏/阅读记录一条不动
-                        if (!acct.isEmpty()) OnlineFavStore.clear(MainActivity.this, acct);
+                        // 【v2.3】登出：只清当前账号在线收藏与云端阅读记录缓存，本地记录一条不动
+                        if (!acct.isEmpty()) {
+                            OnlineFavStore.clear(MainActivity.this, acct);
+                            ReadHistoryStore.clear(MainActivity.this, acct);
+                        }
                         Toast.makeText(MainActivity.this, "已退出登录（本地收藏保留）",
                                 Toast.LENGTH_SHORT).show();
                         refreshSettingsPage();
@@ -2505,6 +2718,27 @@ public class MainActivity extends Activity implements Downloader.Listener {
                                     });
                                 }
                             });
+                            // 【v2.3】登录成功 → 立即拉取账号云端阅读记录（绕过节流）
+                            new HistorySyncApi(getApplicationContext()).fetchBrowseComics(
+                                    new HistorySyncApi.Callback<List<ReadHistoryStore.OnlineReadItem>>() {
+                                public void onSuccess(List<ReadHistoryStore.OnlineReadItem> data) {
+                                    runOnUiThread(new Runnable() {
+                                        public void run() {
+                                            if (curTab == 4 && libTab == 2 && histSrcTab == 0
+                                                    && onlineHistAdapter != null) {
+                                                onlineHistItems.clear();
+                                                if (data != null) onlineHistItems.addAll(data);
+                                                onlineHistAdapter.notifyDataSetChanged();
+                                                onlineHistEmpty.setText(onlineHistItems.isEmpty()
+                                                        ? "暂无在线阅读记录\n登录后在线阅读的漫画会自动同步" : "");
+                                            }
+                                        }
+                                    });
+                                }
+                                public void onFailure(String msg) {
+                                    // 静默降级，保留缓存
+                                }
+                            }, true);
                         } else {
                             Toast.makeText(MainActivity.this,
                                     "登录失败：" + err, Toast.LENGTH_LONG).show();
@@ -3255,6 +3489,20 @@ public class MainActivity extends Activity implements Downloader.Listener {
         startActivity(i);
     }
 
+    /** 【v2.3】R4：在线阅读记录条目跳转，携带目标章节 ID/名称供详情页定位 */
+    private void openOnlineDetail(Api.Comic c, String targetId, String targetName) {
+        Intent i = new Intent(this, ComicDetailActivity.class);
+        i.putExtra("name", c.name);
+        i.putExtra("pw", c.pathWord);
+        i.putExtra("cover", c.cover);
+        i.putExtra("author", c.author);
+        i.putExtra("status", c.status);
+        i.putExtra("brief", c.brief);
+        i.putExtra("target_chapter_id", targetId == null ? "" : targetId);
+        i.putExtra("target_chapter_name", targetName == null ? "" : targetName);
+        startActivity(i);
+    }
+
     /** 打开本地漫画详情页（章节胶囊 + 进度标记，可直接跳读） */
     private void openLocalDetailPage(final LocalItem it) {
         Intent i = new Intent(MainActivity.this, LocalDetailActivity.class);
@@ -3292,7 +3540,13 @@ public class MainActivity extends Activity implements Downloader.Listener {
     @Override
     protected void onResume() {
         super.onResume();
-        if (curTab == 4) refreshLibTab();
+        if (curTab == 4) {
+            refreshLibTab();
+            // 【v2.3】切回前台：阅读记录「在线」tab 且已登录时静默刷新（30s 节流防风控）
+            if (libTab == 2 && histSrcTab == 0 && Prefs.loggedIn(this)) {
+                refreshOnlineHistory(false);
+            }
+        }
         if (curTab == 3) refreshDownloadPage();
         if (curTab == 2) refreshBrowse();
     }

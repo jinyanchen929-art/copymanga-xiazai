@@ -69,6 +69,11 @@ public class ComicDetailActivity extends Activity {
     private ListView list;
     private boolean expanded = false;
 
+    // 【v2.3】R4：在线阅读记录条目点击跳转时携带的目标章节
+    private String targetChapterId = "";
+    private String targetChapterName = "";
+    private int targetChapterIndex = -1;
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -79,7 +84,11 @@ public class ComicDetailActivity extends Activity {
         author = getIntent().getStringExtra("author");
         status = getIntent().getStringExtra("status");
         brief = getIntent().getStringExtra("brief");
+        targetChapterId = getIntent().getStringExtra("target_chapter_id");
+        targetChapterName = getIntent().getStringExtra("target_chapter_name");
         if (comicName == null) comicName = "";
+        if (targetChapterId == null) targetChapterId = "";
+        if (targetChapterName == null) targetChapterName = "";
         buildUi();
         loadChapters();
     }
@@ -321,8 +330,31 @@ public class ComicDetailActivity extends Activity {
         return t;
     }
 
+    /** 【v2.3】R4：按 target_chapter_id → target_chapter_name → resumeIndex() 定位，失败降级不崩溃 */
+    private int resolveTargetChapter() {
+        targetChapterIndex = -1;
+        if (targetChapterId.isEmpty() && targetChapterName.isEmpty()) return resumeIndex();
+        for (int i = 0; i < chapters.size(); i++) {
+            if (!targetChapterId.isEmpty() && targetChapterId.equals(chapters.get(i).uuid)) {
+                targetChapterIndex = i;
+                return i;
+            }
+        }
+        for (int i = 0; i < chapters.size(); i++) {
+            if (!targetChapterName.isEmpty() && targetChapterName.equals(chapters.get(i).name)) {
+                targetChapterIndex = i;
+                return i;
+            }
+        }
+        return resumeIndex();
+    }
+
+    /** 【v2.3】R5：在线详情页按 SRC_ONLINE 读「继续阅读」章节；有跳转目标时优先 */
     private int resumeIndex() {
-        String last = Prefs.lastChapter(this, comicName);
+        if (targetChapterIndex >= 0 && targetChapterIndex < chapters.size()) {
+            return targetChapterIndex;
+        }
+        String last = Prefs.lastChapter(this, comicName, Prefs.SRC_ONLINE);
         if (last != null && !last.isEmpty()) {
             for (int i = 0; i < chapters.size(); i++) {
                 if (chapters.get(i).name.equals(last)) return i;
@@ -542,6 +574,7 @@ public class ComicDetailActivity extends Activity {
                         chapters.addAll(first);
                         localMap.clear();
                         localMap.putAll(lm);
+                        resolveTargetChapter(); // 【v2.3】R4 目标章节定位
                         rebuildRows();          // 【v1.8】按分组重建行模型
                         rebuildGroupIndex();    // 【v2.0】刷新单行本入口
                         adapter.notifyDataSetChanged();
@@ -565,6 +598,7 @@ public class ComicDetailActivity extends Activity {
                         public void run() {
                             chapters.addAll(extra);
                             localMap.putAll(lm2);
+                            resolveTargetChapter(); // 【v2.3】R4 其它分组补齐后再尝试定位
                             rebuildRows();      // 【v1.8】补齐分组后重建行模型
                             rebuildGroupIndex(); // 【v2.0】补齐分组后刷新单行本入口
                             adapter.notifyDataSetChanged();
@@ -1041,7 +1075,11 @@ public class ComicDetailActivity extends Activity {
                 t.setVisibility(View.VISIBLE);
                 Api.Chapter c = chapters.get(idx);
                 boolean done = localMap.containsKey(c.uuid);
-                boolean current = c.name.equals(Prefs.lastChapter(ComicDetailActivity.this, comicName));
+                // 【v2.3】R5 在线来源 + R4 目标章节高亮
+                boolean current = c.name.equals(Prefs.lastChapter(
+                        ComicDetailActivity.this, comicName, Prefs.SRC_ONLINE))
+                        || (targetChapterIndex >= 0 && targetChapterIndex < chapters.size()
+                            && c.name.equals(chapters.get(targetChapterIndex).name));
                 boolean picked = selected.contains(idx);
                 if (picked) {
                     t.setText("✓ " + c.name);

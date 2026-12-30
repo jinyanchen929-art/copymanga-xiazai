@@ -1692,6 +1692,12 @@ public class Api {
         return requestRaw(base, path, 2);
     }
 
+    /** 【v2.3】拉取账号云端阅读记录（只读，分页），复用 requestRaw 自动带 Token/Web 头。 */
+    public JSONObject browseComics(int offset) throws Exception {
+        String path = "/member/browse/comics?limit=30&offset=" + Math.max(0, offset);
+        return requestRaw(base, path, 2);
+    }
+
     /** 取漫画 UUID（增删接口 comic_id 必须是 UUID，不是 pathWord）。 */
     public String comicUuid(String pathWord) throws Exception {
         if (pathWord == null || pathWord.isEmpty()) return "";
