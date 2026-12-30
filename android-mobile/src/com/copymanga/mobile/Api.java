@@ -37,6 +37,8 @@ public class Api {
         /** 【v1.8】本地收藏可选字段（老数据缺省 0 / ""） */
         public long addedAt = 0;
         public String uuid = "";
+        /** 【v2.3+】题材 tag：每项 String[]{name, path_word}，如 {"彩色", "COLOR"}；缺省空列表 */
+        public List<String[]> theme = new ArrayList<String[]>();
     }
 
     public static final class Chapter {
@@ -1009,9 +1011,35 @@ public class Api {
         cm.cover = c.optString("cover", "");
         cm.author = c.optJSONArray("author") != null ? joinArr(c.optJSONArray("author"))
                 : c.optString("author", "");
-        cm.status = c.optString("status", "");
+        // 【v2.3+】服务端 status 可能是 {"value":0,"display":"連載中"} 对象或其 JSON 字符串形态，
+        // 取 display 展示文案，避免直接显示 "0"
+        JSONObject statusObj = c.optJSONObject("status");
+        if (statusObj != null) {
+            cm.status = statusObj.optString("display", "");
+        } else {
+            String statusStr = c.optString("status", "");
+            if (statusStr != null && statusStr.trim().startsWith("{")) {
+                try {
+                    cm.status = new JSONObject(statusStr).optString("display", statusStr);
+                } catch (Exception ignored) {
+                    cm.status = statusStr;
+                }
+            } else {
+                cm.status = statusStr;
+            }
+        }
         cm.popular = c.optLong("popular", 0);
         cm.brief = c.optString("brief", "");
+        JSONArray ta = c.optJSONArray("theme");
+        if (ta != null) {
+            for (int i = 0; i < ta.length(); i++) {
+                JSONObject t = ta.optJSONObject(i);
+                if (t == null) continue;
+                String n = t.optString("name", "");
+                String pw = t.optString("path_word", "");
+                if (!n.isEmpty() && !pw.isEmpty()) cm.theme.add(new String[]{n, pw});
+            }
+        }
         return cm;
     }
 
@@ -1171,6 +1199,14 @@ public class Api {
     public List<Comic> search(String keyword, int offset) throws Exception {
         String q = URLEncoder.encode(keyword, "UTF-8");
         JSONObject r = requestFast("/search/comic?q=" + q + "&q_type=&limit="
+                + PAGE_SIZE + "&offset=" + offset);
+        return parseComicList(r.optJSONArray("list"));
+    }
+
+    /** 【v2.3+】按作者搜索（q_type=author），与 search() 并列，仅 q_type 不同 */
+    public List<Comic> searchByAuthor(String keyword, int offset) throws Exception {
+        String q = URLEncoder.encode(keyword == null ? "" : keyword, "UTF-8");
+        JSONObject r = requestFast("/search/comic?q=" + q + "&q_type=author&limit="
                 + PAGE_SIZE + "&offset=" + offset);
         return parseComicList(r.optJSONArray("list"));
     }
@@ -1534,11 +1570,22 @@ public class Api {
         return parseComicList(r.optJSONArray("list"));
     }
 
+    /** 【v2.3+】复用 chapterGroups() 已拿到的 /comic2 响应，避免详情补拉重复请求 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Object[]> COMIC2_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<String, Object[]>();
+    private static final long COMIC2_CACHE_MS = 60_000L;
+
     public Comic detail(String pathWord) throws Exception {
+        Object[] hit = COMIC2_CACHE.get(pathWord);
+        if (hit != null && (Long) hit[1] > System.currentTimeMillis()) {
+            return (Comic) hit[0];
+        }
         JSONObject r = requestFast("/comic2/" + pathWord + "?in_mainland=true");
-        JSONObject c = r.optJSONObject("comic");
-        if (c == null) throw new ApiError("详情为空");
-        return parseComic(c);
+        JSONObject comicObj = r.optJSONObject("comic");
+        if (comicObj == null) throw new ApiError("详情为空");
+        Comic cm = parseComic(comicObj);
+        COMIC2_CACHE.put(pathWord, new Object[]{cm, System.currentTimeMillis() + COMIC2_CACHE_MS});
+        return cm;
     }
 
     /**
@@ -1590,6 +1637,12 @@ public class Api {
         }
         List<ChapterGroup> out = new ArrayList<>();
         JSONObject r = requestFast("/comic2/" + pathWord + "?in_mainland=true");
+        // 【v2.3+】顺手复用本次 /comic2 响应写详情缓存，供 detail(pw) 零 HTTP 命中
+        JSONObject comicObj = r.optJSONObject("comic");
+        if (comicObj != null) {
+            COMIC2_CACHE.put(pathWord,
+                    new Object[]{parseComic(comicObj), System.currentTimeMillis() + COMIC2_CACHE_MS});
+        }
         JSONObject groups = r.optJSONObject("groups");
         if (groups == null) return out;
         java.util.Iterator<String> it = groups.keys();

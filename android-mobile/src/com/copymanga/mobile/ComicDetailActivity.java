@@ -44,6 +44,12 @@ public class ComicDetailActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private String comicName, pw, cover, author, status, brief;
+    /** 【v2.3+】题材 tag：每项 String[]{name, path_word}，来自 /comic2 详情 */
+    private List<String[]> themes = new ArrayList<String[]>();
+    private TextView authorView;
+    private LinearLayout themeChipRow;
+    private LinearLayout heroHost;
+    private View heroCard;
     private final List<Api.Chapter> chapters = new ArrayList<>();
     /** uuid → 本地已下载图片张数 */
     private final Map<String, Integer> localMap = new HashMap<>();
@@ -91,12 +97,13 @@ public class ComicDetailActivity extends Activity {
         if (targetChapterName == null) targetChapterName = "";
         buildUi();
         loadChapters();
+        // 【v2.3+】激活详情补拉以拿到 theme[] 与 author（命中 COMIC2_CACHE 时零新增 HTTP）
+        loadDetailAsync();
     }
 
-    /** 详情与章节并行拉取（漫画信息大多已由列表页带过来，缺失时补拉） */
+    /** 详情与章节并行拉取（命中 COMIC2_CACHE 时零 HTTP，仅竞态补拉一次既有 /comic2） */
     private void loadDetailAsync() {
         if (pw == null || pw.isEmpty()) return;
-        if (cover != null && !cover.isEmpty() && brief != null && !brief.isEmpty()) return;
         net.execute(new Runnable() {
             public void run() {
                 try {
@@ -108,6 +115,7 @@ public class ComicDetailActivity extends Activity {
                             if (c.author != null && !c.author.isEmpty()) author = c.author;
                             if (c.status != null && !c.status.isEmpty()) status = c.status;
                             if (c.brief != null && !c.brief.isEmpty()) brief = c.brief;
+                            if (c.theme != null) themes = c.theme;
                             rebuildHero();
                         }
                     });
@@ -117,15 +125,18 @@ public class ComicDetailActivity extends Activity {
         });
     }
 
-    /** 刷新封面卡片（详情异步回来后调用） */
+    /** 刷新封面卡片（详情异步回来后重建作者行与 theme chip，不覆盖 status chip） */
     private void rebuildHero() {
-        if (list == null) return;
-        View head = list.getChildAt(0);
-        if (head == null) return;
-        // 头部是 ListView 的 header，简化起见只更新状态行文案
         if (statusLine != null && chapters.size() > 0) {
             statusLine.setText(chapters.size() + " 章 · 点章节开始阅读或下载");
         }
+        if (heroHost == null || heroCard == null) return;
+        int idx = heroHost.indexOfChild(heroCard);
+        if (idx < 0) return;
+        heroHost.removeViewAt(idx);
+        heroCard = buildHero();
+        heroHost.addView(heroCard, idx);
+        heroHost.requestLayout();
     }
 
     // ------------------------------------------------------------ UI
@@ -177,7 +188,9 @@ public class ComicDetailActivity extends Activity {
         LinearLayout head = Ui.vertical(this);
         head.setBackgroundColor(Ui.BG);
         head.setPadding(0, Ui.dp(this, 10), 0, 0);
-        head.addView(buildHero());
+        heroHost = head;
+        heroCard = buildHero();
+        head.addView(heroCard);
 
         // 章节小标题
         LinearLayout secRow = Ui.horizontal(this);
@@ -247,10 +260,20 @@ public class ComicDetailActivity extends Activity {
         title.setMaxLines(2);
         info.addView(title);
 
-        TextView au = Ui.text(this, author == null || author.isEmpty() ? "作者：佚名" : "作者：" + author,
-                12, Ui.TEXT2, false);
-        au.setPadding(0, Ui.dp(this, 6), 0, 0);
-        info.addView(au);
+        // 【v2.3+】R2：作者行可点击（Ui.PRIMARY + 下划线 + 点击态），佚名/空不可点
+        final boolean canAuthor = author != null && !author.isEmpty()
+                && !"佚名".equals(author.trim());
+        authorView = Ui.text(this, canAuthor ? "作者：" + author : "作者：佚名",
+                12, canAuthor ? Ui.PRIMARY : Ui.TEXT2, false);
+        authorView.setPadding(0, Ui.dp(this, 6), 0, 0);
+        if (canAuthor) {
+            authorView.setPaintFlags(authorView.getPaintFlags()
+                    | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+            authorView.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { goAuthorSearch(); }
+            });
+        }
+        info.addView(authorView);
 
         // 状态 chip
         LinearLayout chips = Ui.horizontal(this);
@@ -259,6 +282,25 @@ public class ComicDetailActivity extends Activity {
             chips.addView(chip(status, Color.parseColor("#EEE9FF"), Ui.PRIMARY));
         }
         info.addView(chips);
+
+        // 【v2.3+】R1：状态 chip 下方追加 theme chip（≤4 个，按下态，可点击）
+        themeChipRow = Ui.horizontal(this);
+        if (themes != null && !themes.isEmpty()) {
+            themeChipRow.setPadding(0, Ui.dp(this, 6), 0, 0);
+            int max = Math.min(4, themes.size());
+            for (int i = 0; i < max; i++) {
+                final String[] t = themes.get(i);
+                if (t == null || t.length < 2) continue;
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) cp.leftMargin = Ui.dp(this, 6);
+                themeChipRow.addView(chipClickable(t[0], Color.parseColor("#EEE9FF"),
+                        Ui.PRIMARY, new View.OnClickListener() {
+                            public void onClick(View v) { goThemeBrowse(t); }
+                        }), cp);
+            }
+        }
+        info.addView(themeChipRow);
         top.addView(info);
         card.addView(top);
 
@@ -328,6 +370,50 @@ public class ComicDetailActivity extends Activity {
         t.setPadding(Ui.dp(this, 9), Ui.dp(this, 3), Ui.dp(this, 9), Ui.dp(this, 3));
         t.setBackground(Ui.round(bg, 8, this));
         return t;
+    }
+
+    /** 【v2.3+】可点击 chip：沿用胶囊样式，附加按下变浅的点击反馈 */
+    private TextView chipClickable(String text, final int bg, int fg,
+                                   View.OnClickListener listener) {
+        final TextView t = chip(text, bg, fg);
+        t.setClickable(true);
+        t.setOnClickListener(listener);
+        t.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                int action = ev.getAction();
+                if (action == android.view.MotionEvent.ACTION_DOWN) {
+                    t.setAlpha(0.6f);
+                } else if (action == android.view.MotionEvent.ACTION_UP
+                        || action == android.view.MotionEvent.ACTION_CANCEL) {
+                    t.setAlpha(1f);
+                }
+                return false;
+            }
+        });
+        return t;
+    }
+
+    /** 【v2.3+】R1：点击题材 chip → 分类浏览页并应用 theme=path_word 筛选 */
+    private void goThemeBrowse(String[] theme) {
+        if (theme == null || theme.length < 2) return;
+        Intent i = new Intent(this, MainActivity.class);
+        i.putExtra("open_tab", 2);
+        i.putExtra("browse_theme_pw", theme[1]);
+        i.putExtra("browse_theme_name", theme[0]);
+        i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(i);
+    }
+
+    /** 【v2.3+】R2：点击作者名 → 以首作者名进入 q_type=author 搜索页 */
+    private void goAuthorSearch() {
+        if (author == null || author.isEmpty() || "佚名".equals(author.trim())) return;
+        String first = author.split(" / ")[0].trim();
+        if (first.isEmpty() || "佚名".equals(first)) return;
+        Intent i = new Intent(this, MainActivity.class);
+        i.putExtra("open_tab", 1);
+        i.putExtra("search_author", first);
+        i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(i);
     }
 
     /** 【v2.3】R4：按 target_chapter_id → target_chapter_name → resumeIndex() 定位，失败降级不崩溃 */

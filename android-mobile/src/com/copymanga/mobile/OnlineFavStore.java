@@ -38,6 +38,8 @@ public class OnlineFavStore {
         public String updatedAt = "";
         public long addedAt = 0;
         public String syncState = SYNCED;
+        /** 【v2.3+】嵌套 comic.last_chapter_name = 漫画最新章节 */
+        public String latestChapterName = "";
     }
 
     /** 书架展示项：本地收藏 + 来源角标 + 已下载状态（继承 Comic 以复用详情页跳转） */
@@ -48,6 +50,8 @@ public class OnlineFavStore {
         public String uuid = "";
         public String updatedAt = "";
         public String syncState = SYNCED;
+        /** 【v2.3+】在线来源漫画最新章节；本地来源留空 */
+        public String latestChapterName = "";
     }
 
     // ---------------------------------------------------------------- 缓存读写
@@ -225,6 +229,7 @@ public class OnlineFavStore {
         it.updatedAt = o.updatedAt;
         it.addedAt = o.addedAt;
         it.syncState = o.syncState;
+        it.latestChapterName = o.latestChapterName;
         it.source = SRC_ONLINE;
         return it;
     }
@@ -270,6 +275,7 @@ public class OnlineFavStore {
             o.put("updatedAt", f.updatedAt);
             o.put("addedAt", f.addedAt);
             o.put("syncState", f.syncState);
+            o.put("latestChapterName", f.latestChapterName);
         } catch (Exception ignored) {
         }
         return o;
@@ -287,6 +293,7 @@ public class OnlineFavStore {
         f.updatedAt = o.optString("updatedAt", "");
         f.addedAt = o.optLong("addedAt", 0);
         f.syncState = o.optString("syncState", SYNCED);
+        f.latestChapterName = o.optString("latestChapterName", "");
         return f;
     }
 

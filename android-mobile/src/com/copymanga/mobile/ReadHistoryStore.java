@@ -28,6 +28,8 @@ public class ReadHistoryStore {
         public String status = "";
         public String lastChapterId = "";
         public String lastChapterName = "";
+        /** 【v2.3+】嵌套 comic.last_chapter_name = 漫画最新章节，与顶层 lastChapterName 语义严格分离 */
+        public String comicLastChapterName = "";
     }
 
     // ---------------------------------------------------------------- 缓存读写
@@ -118,6 +120,7 @@ public class ReadHistoryStore {
             o.put("status", it.status);
             o.put("lastChapterId", it.lastChapterId);
             o.put("lastChapterName", it.lastChapterName);
+            o.put("comicLastChapterName", it.comicLastChapterName);
         } catch (Exception ignored) {
         }
         return o;
@@ -134,6 +137,7 @@ public class ReadHistoryStore {
         it.status = o.optString("status", "");
         it.lastChapterId = o.optString("lastChapterId", "");
         it.lastChapterName = o.optString("lastChapterName", "");
+        it.comicLastChapterName = o.optString("comicLastChapterName", "");
         return it;
     }
 }

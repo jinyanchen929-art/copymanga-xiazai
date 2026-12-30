@@ -118,8 +118,8 @@ public class HistorySyncApi {
     /** 容错解析：顶层 id/last_chapter_* + 嵌套 comic{}，任一缺失均降级为空串 */
     private static ReadHistoryStore.OnlineReadItem parseItem(JSONObject o) {
         if (o == null) return null;
-        JSONObject c = o.optJSONObject("comic");
-        if (c == null) c = o;
+        JSONObject comicObj = o.optJSONObject("comic");
+        JSONObject c = comicObj == null ? o : comicObj;
         ReadHistoryStore.OnlineReadItem it = new ReadHistoryStore.OnlineReadItem();
         it.id = o.optString("id", "");
         it.lastChapterId = o.optString("last_chapter_id", "");
@@ -146,6 +146,10 @@ public class HistorySyncApi {
         if (it.id.isEmpty()) it.id = c.optString("id", "");
         if (it.lastChapterId.isEmpty()) it.lastChapterId = c.optString("last_chapter_id", "");
         if (it.lastChapterName.isEmpty()) it.lastChapterName = c.optString("last_chapter_name", "");
+        // 最新章节仅从嵌套 comic 对象解析，禁止顶层兜底（顶层 last_chapter_name 是"最近阅读"）
+        if (comicObj != null) {
+            it.comicLastChapterName = comicObj.optString("last_chapter_name", "");
+        }
         return it;
     }
 

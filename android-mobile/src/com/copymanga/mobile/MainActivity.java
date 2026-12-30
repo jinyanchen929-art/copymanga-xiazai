@@ -93,6 +93,10 @@ public class MainActivity extends Activity implements Downloader.Listener {
     private boolean searchNoMore = false;
     private String searchWord = "";
     private TextView searchFoot;
+    /** 【v2.3+】R2：作者直达搜索模式（q_type=author），用户手动编辑/点搜索即清除 */
+    private boolean searchAuthorMode = false;
+    private boolean settingSearchInput = false;
+    private String searchHint = "搜索漫画名 / 作者";
 
     // 下载
     private DownloadAdapter dlAdapter;
@@ -161,7 +165,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
             }
         }, "src-check").start();
         buildRoot();
-        switchTab(0);
+        // 【v2.3+】R1/R2：冷启动消费详情页跳转 Intent，无跳转则默认发现页
+        if (!consumeIntent(getIntent())) switchTab(0);
         // 【v1.8】通知权限（Android 13+）——下载完成通知需要；拒绝也不影响下载
         requestNotificationPermissionIfNeeded();
         // 【v1.9】冷启动恢复未完成下载队列（只恢复记录，不自动启动前台服务——
@@ -173,6 +178,60 @@ public class MainActivity extends Activity implements Downloader.Listener {
             // 【v2.3】已登录：启动时后台拉取账号云端阅读记录
             new HistorySyncApi(getApplicationContext()).fetchBrowseComics(null);
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        consumeIntent(intent);
+    }
+
+    /** 【v2.3+】R1/R2：消费详情页跨页 Intent，返回 true 表示已处理 */
+    private boolean consumeIntent(Intent intent) {
+        if (intent == null) return false;
+        int tab = intent.getIntExtra("open_tab", -1);
+        if (tab == 2) {
+            String pw = intent.getStringExtra("browse_theme_pw");
+            String name = intent.getStringExtra("browse_theme_name");
+            if (pw != null && !pw.isEmpty()) {
+                pendingBrowseThemePathWord = pw;
+                pendingBrowseThemeName = name == null ? "" : name;
+                browseThemePathOverride = pw;
+                browseSource = 0;
+                browseOrder = 0;
+                browseTop = 0;
+                browseTheme = -1;
+                boolean fresh = (pages.size() <= 2 || pages.get(2) == null);
+                switchTab(2);
+                if (browseTitle != null && !pendingBrowseThemeName.isEmpty()) {
+                    browseTitle.setText(pendingBrowseThemeName);
+                }
+                if (!fresh) {
+                    // switchTab 在 curTab 已为 2 时早退，这里显式确保按 override 刷新
+                    loadBrowse(true);
+                    // 栈内复用时题材 chip 可能已加载，需在现有列表上匹配/合成 pending theme
+                    if (browseThemes.size() > 1) applyPendingBrowseTheme();
+                    else loadBrowseThemes();
+                }
+                return true;
+            }
+        } else if (tab == 1) {
+            String author = intent.getStringExtra("search_author");
+            if (author != null && !author.isEmpty()) {
+                ensurePage(1);
+                switchTab(1);
+                settingSearchInput = true;
+                searchInput.setText(author);
+                settingSearchInput = false;
+                searchAuthorMode = true;
+                searchHint = "作者：" + author;
+                searchInput.setHint(searchHint);
+                doSearch(true);
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 【v1.8】Android 13+ 动态申请 POST_NOTIFICATIONS；拒绝则仅无通知，下载照常 */
@@ -789,8 +848,17 @@ public class MainActivity extends Activity implements Downloader.Listener {
         searchInput.setBackgroundResource(R.drawable.search_bg);
         searchInput.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
         searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchInput.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                // 手动编辑搜索框即退出作者搜索模式
+                if (!settingSearchInput) clearAuthorSearchMode();
+            }
+            public void afterTextChanged(android.text.Editable e) { }
+        });
         searchInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent e) {
+                clearAuthorSearchMode();
                 doSearch(true);
                 return true;
             }
@@ -809,7 +877,10 @@ public class MainActivity extends Activity implements Downloader.Listener {
         blp.leftMargin = Ui.dp(this, 10);
         btn.setLayoutParams(blp);
         btn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { doSearch(true); }
+            public void onClick(View v) {
+                clearAuthorSearchMode();
+                doSearch(true);
+            }
         });
         head.addView(btn);
         page.addView(head);
@@ -848,6 +919,13 @@ public class MainActivity extends Activity implements Downloader.Listener {
         return page;
     }
 
+    /** 【v2.3+】R2：退出作者直达模式，恢复普通搜索 */
+    private void clearAuthorSearchMode() {
+        searchAuthorMode = false;
+        searchHint = "搜索漫画名 / 作者";
+        if (searchInput != null) searchInput.setHint(searchHint);
+    }
+
     private void doSearch(final boolean reset) {
         String kw = searchInput.getText().toString().trim();
         if (kw.isEmpty()) {
@@ -869,11 +947,13 @@ public class MainActivity extends Activity implements Downloader.Listener {
         searchLoading = true;
         searchFoot.setText("搜索中…");
         final int off = reset ? 0 : searchOffset;
+        final boolean authorMode = searchAuthorMode;
         net.execute(new Runnable() {
             public void run() {
                 try {
                     Api api = Prefs.getApi(MainActivity.this);
-                    final List<Api.Comic> list = api.search(searchWord, off);
+                    final List<Api.Comic> list = authorMode
+                            ? api.searchByAuthor(searchWord, off) : api.search(searchWord, off);
                     searchOffset = off + list.size();
                     final boolean empty = list.isEmpty();
                     ui.post(new Runnable() {
@@ -1245,6 +1325,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
     private final List<TextView> browseOrderViews = new ArrayList<>();
     private final List<TextView> browseTopViews = new ArrayList<>();
     private LinearLayout browseThemeRow;
+    private TextView browseTitle;
+    /** 【v2.3+】R1：pending theme + path_word 覆盖串，解决 chip 异步加载竞态与 Q3 */
+    private String pendingBrowseThemePathWord = "";
+    private String pendingBrowseThemeName = "";
+    private String browseThemePathOverride = "";
 
     private View buildBrowse() {
         LinearLayout page = Ui.vertical(this);
@@ -1253,7 +1338,9 @@ public class MainActivity extends Activity implements Downloader.Listener {
         head.setBackgroundColor(Ui.CARD);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
-        head.addView(Ui.text(this, "分类浏览", 17, Ui.TEXT, true),
+        browseTitle = Ui.text(this, "分类浏览", 17, Ui.TEXT, true);
+        browseTitle.setMaxLines(1);
+        head.addView(browseTitle,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView refresh = Ui.text(this, "⟳ 刷新", 12.5f, Ui.PRIMARY, true);
         refresh.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
@@ -1288,6 +1375,11 @@ public class MainActivity extends Activity implements Downloader.Listener {
                 public void onClick(View v) {
                     if (browseSource == idx) return;
                     browseSource = idx;
+                    // 切数据源清 override / pending，恢复标题
+                    browseThemePathOverride = "";
+                    pendingBrowseThemePathWord = "";
+                    pendingBrowseThemeName = "";
+                    if (browseTitle != null) browseTitle.setText("分类浏览");
                     styleBrowseChips();
                     browseTheme = -1;
                     browseOffset = 0;
@@ -1441,6 +1533,13 @@ public class MainActivity extends Activity implements Downloader.Listener {
                             t.setOnClickListener(new View.OnClickListener() {
                                 public void onClick(View v) {
                                     browseTheme = idx;
+                                    browseThemePathOverride = "";
+                                    pendingBrowseThemePathWord = "";
+                                    pendingBrowseThemeName = "";
+                                    if (browseTitle != null) {
+                                        browseTitle.setText(idx == 0 ? "分类浏览"
+                                                : browseThemes.get(idx)[0]);
+                                    }
                                     styleBrowseChips();
                                     browseOffset = 0;
                                     loadBrowse(true);
@@ -1448,11 +1547,62 @@ public class MainActivity extends Activity implements Downloader.Listener {
                             });
                             browseThemeRow.addView(t);
                         }
+                        applyPendingBrowseTheme();
                         styleBrowseChips();
                     }
                 });
             }
         });
+    }
+
+    /** 【v2.3+】按 path_word 匹配 pending theme 并选中；未匹配则合成 chip（PRD Q3） */
+    private void applyPendingBrowseTheme() {
+        if (pendingBrowseThemePathWord.isEmpty()) return;
+        int match = -1;
+        for (int i = 1; i < browseThemes.size(); i++) {
+            if (pendingBrowseThemePathWord.equals(browseThemes.get(i)[1])) {
+                match = i;
+                break;
+            }
+        }
+        if (match >= 0) {
+            browseTheme = match;
+        } else {
+            String label = pendingBrowseThemeName.isEmpty()
+                    ? pendingBrowseThemePathWord : pendingBrowseThemeName;
+            browseThemes.add(new String[]{label, pendingBrowseThemePathWord});
+            final int idx = browseThemes.size() - 1;
+            browseTheme = idx;
+            if (browseThemeRow != null) {
+                TextView t = Ui.text(this, label, 12.5f, Ui.TEXT2, false);
+                t.setGravity(Gravity.CENTER);
+                t.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.rightMargin = Ui.dp(this, 8);
+                t.setLayoutParams(lp);
+                t.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        browseTheme = idx;
+                        browseThemePathOverride = "";
+                        pendingBrowseThemePathWord = "";
+                        pendingBrowseThemeName = "";
+                        if (browseTitle != null) browseTitle.setText(browseThemes.get(idx)[0]);
+                        styleBrowseChips();
+                        browseOffset = 0;
+                        loadBrowse(true);
+                    }
+                });
+                browseThemeRow.addView(t);
+            }
+        }
+        if (browseTitle != null && !pendingBrowseThemeName.isEmpty()) {
+            browseTitle.setText(pendingBrowseThemeName);
+        }
+        pendingBrowseThemePathWord = "";
+        pendingBrowseThemeName = "";
+        browseThemePathOverride = "";
+        styleBrowseChips();
     }
 
     /** chip 选中样式 */
@@ -1505,8 +1655,9 @@ public class MainActivity extends Activity implements Downloader.Listener {
         final int src = browseSource;
         final String ordering = BROWSE_ORDERS[browseOrder][1];
         final String top = BROWSE_TOPS[browseTop][1];
-        final String theme = (browseTheme >= 0 && browseTheme < browseThemes.size())
-                ? browseThemes.get(browseTheme)[1] : "";
+        final String theme = !browseThemePathOverride.isEmpty() ? browseThemePathOverride
+                : ((browseTheme >= 0 && browseTheme < browseThemes.size())
+                        ? browseThemes.get(browseTheme)[1] : "");
         net.execute(new Runnable() {
             public void run() {
                 List<Api.Comic> list = new ArrayList<>();
@@ -1533,7 +1684,8 @@ public class MainActivity extends Activity implements Downloader.Listener {
                         }
                         browseAdapter.setData(fl, off > 0);
                         browseOffset = off + fl.size();
-                        browseFoot.setText(fl.isEmpty() ? "没有更多了" : "");
+                        browseFoot.setText(fl.isEmpty()
+                                ? (off == 0 ? "没有找到相关漫画" : "没有更多了") : "");
                         if (fl.isEmpty() || fl.size() < Api.PAGE_SIZE) browseNoMore = true;
                     }
                 });
@@ -2027,9 +2179,16 @@ public class MainActivity extends Activity implements Downloader.Listener {
             TextView sub = Ui.text(MainActivity.this, "", 10.5f, Ui.TEXT2, false);
             sub.setPadding(0, Ui.dp(MainActivity.this, 2), 0, 0);
             sub.setTag("s");
+            // 【v2.3+】R3：在线来源卡片「最新：{章节}」，空则隐藏
+            TextView latest = Ui.text(MainActivity.this, "", 11, Ui.TEXT2, false);
+            latest.setPadding(0, Ui.dp(MainActivity.this, 2), 0, 0);
+            latest.setMaxLines(1);
+            latest.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            latest.setTag("l");
             card.addView(cover);
             card.addView(name);
             card.addView(sub);
+            card.addView(latest);
             return card;
         }
 
@@ -2037,7 +2196,20 @@ public class MainActivity extends Activity implements Downloader.Listener {
             ImageView cover = (ImageView) card.findViewWithTag("c");
             TextView name = (TextView) card.findViewWithTag("n");
             TextView sub = (TextView) card.findViewWithTag("s");
-            if (cover == null || name == null || sub == null) return;
+            TextView latest = (TextView) card.findViewWithTag("l");
+            if (cover == null || name == null || sub == null || latest == null) return;
+            // 【v2.3+】R3：仅在线来源（online/both）显示最新章节，本地来源/空值隐藏
+            String latestCh = "";
+            if (cm instanceof OnlineFavStore.FavItem
+                    && !OnlineFavStore.SRC_LOCAL.equals(((OnlineFavStore.FavItem) cm).source)) {
+                latestCh = ((OnlineFavStore.FavItem) cm).latestChapterName;
+            }
+            if (latestCh == null || latestCh.isEmpty()) {
+                latest.setVisibility(View.GONE);
+            } else {
+                latest.setVisibility(View.VISIBLE);
+                latest.setText("最新：" + latestCh);
+            }
             name.setText(cm.name);
             String author = cm.author == null || cm.author.isEmpty() ? "佚名" : cm.author;
             // 【v1.8】登录态收藏项显示来源角标：已同步 / 云端 / 仅本地
@@ -2209,8 +2381,14 @@ public class MainActivity extends Activity implements Downloader.Listener {
             TextView ch = Ui.text(MainActivity.this, "", 12, Ui.TEXT2, false);
             ch.setPadding(0, Ui.dp(MainActivity.this, 5), 0, 0);
             ch.setMaxLines(1);
+            // 【v2.3+】R3：紧跟「最近阅读」下方显示「最新章节」，淡色单行省略，空则 GONE
+            TextView latest = Ui.text(MainActivity.this, "", 11, Ui.TEXT2, false);
+            latest.setPadding(0, Ui.dp(MainActivity.this, 2), 0, 0);
+            latest.setMaxLines(1);
+            latest.setEllipsize(android.text.TextUtils.TruncateAt.END);
             info.addView(name);
             info.addView(ch);
+            info.addView(latest);
             row.addView(info);
 
             TextView tag = Ui.text(MainActivity.this, "云端", 11, Ui.PRIMARY, true);
@@ -2223,6 +2401,12 @@ public class MainActivity extends Activity implements Downloader.Listener {
             String last = (item.lastChapterName == null || item.lastChapterName.isEmpty())
                     ? "未知章节" : item.lastChapterName;
             ch.setText("最近阅读：" + last);
+            if (item.comicLastChapterName == null || item.comicLastChapterName.isEmpty()) {
+                latest.setVisibility(View.GONE);
+            } else {
+                latest.setVisibility(View.VISIBLE);
+                latest.setText("最新章节：" + item.comicLastChapterName);
+            }
             row.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) { openOnlineItem(item); }
             });

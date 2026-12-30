@@ -168,8 +168,8 @@ public class SyncApi {
     /** 列表项可能是 {comic:{...}} 包装，也可能是直接 comic 对象 */
     private static OnlineFavStore.OnlineFav parseComic(JSONObject item) {
         if (item == null) return null;
-        JSONObject c = item.optJSONObject("comic");
-        if (c == null) c = item;
+        JSONObject comicObj = item.optJSONObject("comic");
+        JSONObject c = comicObj == null ? item : comicObj;
         OnlineFavStore.OnlineFav f = new OnlineFavStore.OnlineFav();
         f.pathWord = c.optString("path_word", "");
         if (f.pathWord.isEmpty()) f.pathWord = c.optString("pathWord", "");
@@ -182,6 +182,10 @@ public class SyncApi {
         if (au != null && au.length() > 0) {
             JSONObject a = au.optJSONObject(0);
             if (a != null) f.author = a.optString("name", "");
+        }
+        // 最新章节仅从嵌套 comic 对象解析，禁止扁平兜底
+        if (comicObj != null) {
+            f.latestChapterName = comicObj.optString("last_chapter_name", "");
         }
         f.addedAt = System.currentTimeMillis();
         return f;
