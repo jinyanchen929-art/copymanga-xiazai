@@ -387,6 +387,7 @@ public class Prefs {
     public static final String KEY_WARM_LEVEL = "rd_warm_level";
     public static final String KEY_FIT_MODE = "rd_fit_mode";
     public static final String KEY_SPREAD_T = "rd_spread_t100";
+    public static final String KEY_SWIPE_CHAPTER = "rd_swipe_chapter";
 
     /** 全局阅读模式（设置页可切换，对所有页面生效；老用户旧值 0/1 无缝兼容） */
     public static int readerMode(Context c) {
@@ -415,6 +416,15 @@ public class Prefs {
 
     public static void setReaderWarmOn(Context c, boolean on) {
         putRawInt(c, KEY_WARM_ON, on ? 1 : 0);
+    }
+
+    /** 滑动到边界自动换章开关（全局，所有阅读模式共用；默认开，老用户零感知） */
+    public static boolean swipeNextChapter(Context c) {
+        return rawInt(c, KEY_SWIPE_CHAPTER, 1) != 0;
+    }
+
+    public static void setSwipeNextChapter(Context c, boolean on) {
+        putRawInt(c, KEY_SWIPE_CHAPTER, on ? 1 : 0);
     }
 
     /** 护眼暖色强度百分比 0~100，默认 50 */

@@ -92,7 +92,7 @@ public class ReaderActivity extends Activity {
     private List<String> currentUrls = new ArrayList<>();
 
     private LinearLayout topBar, bottomBar;
-    private TextView titleView, pageView, subTitleView, modeBtn, autoBtn, posView, dirBtn;
+    private TextView titleView, pageView, subTitleView, modeBtn, autoBtn, posView, dirBtn, swBtn;
     private TextView progressText;
     private SeekBar pageBar;
     /** 拖动进度条期间暂停自动隐藏与图片跳转 */
@@ -172,12 +172,14 @@ public class ReaderActivity extends Activity {
             public void onUserInteract() { stopAuto(); }
 
             public void onSwipeNextChapter() {
-                // 末页继续滑动 → 直接进入下一章
+                // 末页继续滑动 → 直接进入下一章（受全局开关控制）
+                if (!Prefs.swipeNextChapter(ReaderActivity.this)) return;
                 gotoChapter(index + 1);
             }
 
             public void onSwipePrevChapter() {
-                // 【v3.2】首页反向滑动 → 进入上一章
+                // 【v3.2】首页反向滑动 → 进入上一章（受全局开关控制）
+                if (!Prefs.swipeNextChapter(ReaderActivity.this)) return;
                 gotoChapter(index - 1);
             }
 
@@ -202,9 +204,9 @@ public class ReaderActivity extends Activity {
         // 【v2.3】点击交给下面的 onTouch 统一处理（含弱网空列表的兜底），
         // 这里不再用 OnItemClick，避免与 onTouch 双重触发导致菜单闪一下又消失。
         scrollList.setOnScrollListener(new AbsListView.OnScrollListener() {
-            public void onScrollStateChanged(AbsListView v, int s) {
-                if (s == SCROLL_STATE_IDLE) saveProgressNow();
-            }
+                            public void onScrollStateChanged(AbsListView v, int s) {
+                                if (s == SCROLL_STATE_IDLE && !seeking) saveProgressNow();
+                            }
             public void onScroll(AbsListView v, int first, int vis, int total) {
                 updateIndicator(first, total);
             }
@@ -237,9 +239,9 @@ public class ReaderActivity extends Activity {
                                     && Math.abs(dy) > Math.abs(e.getX() - downX)) {
                                 int cnt = scrollAdapter.getCount();
                                 if (dy < 0 && scrollList.getLastVisiblePosition() >= cnt - 1) {
-                                    gotoChapter(index + 1);
+                                    if (Prefs.swipeNextChapter(ReaderActivity.this)) gotoChapter(index + 1);
                                 } else if (dy > 0 && scrollList.getFirstVisiblePosition() == 0) {
-                                    gotoChapter(index - 1);
+                                    if (Prefs.swipeNextChapter(ReaderActivity.this)) gotoChapter(index - 1);
                                 }
                             }
                         }
@@ -349,13 +351,12 @@ public class ReaderActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 28)));
         pageBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                if (!fromUser || seeking) return;
+                if (!fromUser) return;
                 int total = currentUrls.size();
                 if (total <= 0) return;
                 int p = Math.max(0, Math.min(progress, total - 1));
-                pageView.setText((p + 1) + "/" + total);
-                if (posView != null) posView.setText((p + 1) + " / " + total);
-                updateProgressText(p, total);
+                // 拖动即跟手跳转，但不落盘（松手时 onStopTrackingTouch 落盘一次）
+                jumpToPage(p, false);
             }
 
             public void onStartTrackingTouch(SeekBar sb) {
@@ -454,6 +455,18 @@ public class ReaderActivity extends Activity {
             public void onClick(View v) { openSettingsDialog(); }
         });
 
+        swBtn = Ui.text(this, "", 11.5f, 0xFFD0D0DC, true);
+        swBtn.setGravity(Gravity.CENTER);
+        swBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 5), Ui.dp(this, 8), Ui.dp(this, 5));
+        swBtn.setBackground(panel(0x33FFFFFF, 12));
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        swLp.leftMargin = Ui.dp(this, 8);
+        tools.addView(swBtn, swLp);
+        swBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleSwipeChapter(); }
+        });
+
         bottomBar.addView(tools);
 
         FrameLayout.LayoutParams botLp = new FrameLayout.LayoutParams(
@@ -464,6 +477,7 @@ public class ReaderActivity extends Activity {
 
         setContentView(root);
         dirBtnText();
+        swBtnText();
         applyMode();
     }
 
@@ -771,6 +785,20 @@ public class ReaderActivity extends Activity {
     private void dirBtnText() {
         if (dirBtn == null) return;
         dirBtn.setText(rtl ? "→ 从右往左" : "→ 从左往右");
+    }
+
+    /** 全局按钮：滑动到边界自动换章开关 */
+    private void swBtnText() {
+        if (swBtn == null) return;
+        swBtn.setText(Prefs.swipeNextChapter(this) ? "⇅ 滑动换章 开" : "⇅ 滑动换章 关");
+    }
+
+    private void toggleSwipeChapter() {
+        boolean on = !Prefs.swipeNextChapter(this);
+        Prefs.setSwipeNextChapter(this, on);
+        swBtnText();
+        Toast.makeText(this, on ? "已开启 滑动到边界自动换章" : "已关闭 滑动到边界自动换章",
+                Toast.LENGTH_SHORT).show();
     }
 
     // ================================================================ 自动翻页
@@ -1139,16 +1167,26 @@ public class ReaderActivity extends Activity {
 
     /** 跳到指定页（0 基图索引） */
     private void jumpToPage(int page) {
+        jumpToPage(page, true);
+    }
+
+    /** 跳到指定页（0 基图索引）；saveProgress=false 供进度条拖动跟手跳转，松手时再落盘 */
+    private void jumpToPage(int page, boolean saveProgress) {
         int total = currentUrls.size();
         if (total <= 0) return;
         int p = Math.max(0, Math.min(page, total - 1));
-        if (isPagerMode()) {
-            pager.setCurrent(p, false);
-        } else {
-            scrollList.setSelection(p);
+        if (!saveProgress) applyingMode = true;
+        try {
+            if (isPagerMode()) {
+                pager.setCurrent(p, false);
+            } else {
+                scrollList.setSelection(p);
+            }
+        } finally {
+            if (!saveProgress) applyingMode = false;
         }
         updateIndicator(p, total);
-        saveProgressNow();
+        if (saveProgress) saveProgressNow();
     }
 
     private int currentPage() {
