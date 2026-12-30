@@ -3184,25 +3184,26 @@ public class MainActivity extends Activity implements Downloader.Listener {
         rowMode.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
         LinearLayout modeLeft = Ui.vertical(this);
         modeLeft.addView(Ui.text(this, "阅读模式", 14, Ui.TEXT, false));
-        TextView modeHint = Ui.text(this, "左右翻页 / 上下滚动，对所有页面生效",
+        TextView modeHint = Ui.text(this, "自动 / 单页 / 双页 / 长条 / 条漫，对所有页面生效",
                 11, Ui.TEXT2, false);
         modeHint.setPadding(0, Ui.dp(this, 3), 0, 0);
         modeLeft.addView(modeHint);
         rowMode.addView(modeLeft, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f));
 
-        // 两个互斥 chip
-        final TextView[] modeViews = new TextView[2];
-        final int[] modeVals = {Prefs.MODE_PAGER, Prefs.MODE_SCROLL};
-        final String[] modeNames = {"左右翻页", "上下滚动"};
-        for (int i = 0; i < 2; i++) {
+        LinearLayout modeChips = Ui.horizontal(this);
+        final TextView[] modeViews = new TextView[5];
+        final int[] modeVals = {Prefs.MODE_AUTO, Prefs.MODE_SINGLE, Prefs.MODE_DOUBLE,
+                Prefs.MODE_LONGSTRIP, Prefs.MODE_SCROLL};
+        final String[] modeNames = {"自动", "单页", "双页", "长条", "条漫"};
+        for (int i = 0; i < 5; i++) {
             final int idx = i;
-            TextView t = Ui.text(this, modeNames[i], 12.5f, Ui.TEXT2, false);
+            TextView t = Ui.text(this, modeNames[i], 11.5f, Ui.TEXT2, false);
             t.setGravity(Gravity.CENTER);
-            t.setPadding(Ui.dp(this, 12), Ui.dp(this, 7), Ui.dp(this, 12), Ui.dp(this, 7));
+            t.setPadding(Ui.dp(this, 5), Ui.dp(this, 7), Ui.dp(this, 5), Ui.dp(this, 7));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.rightMargin = Ui.dp(this, 6);
+            lp.leftMargin = Ui.dp(this, 4);
             t.setLayoutParams(lp);
             t.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
@@ -3220,12 +3221,14 @@ public class MainActivity extends Activity implements Downloader.Listener {
                             "已切换为「" + modeNames[idx] + "」模式", Toast.LENGTH_SHORT).show();
                 }
             });
-            rowMode.addView(t);
+            modeChips.addView(t);
             modeViews[i] = t;
         }
+        rowMode.addView(modeChips, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f));
         int curMode = Prefs.readerMode(this);
         for (int k = 0; k < modeViews.length; k++) {
-            boolean on = (k == curMode);
+            boolean on = (modeVals[k] == curMode);
             modeViews[k].setTextColor(on ? Ui.PRIMARY : Ui.TEXT2);
             modeViews[k].setTypeface(null, on
                     ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);

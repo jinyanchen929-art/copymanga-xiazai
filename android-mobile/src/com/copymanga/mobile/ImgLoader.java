@@ -14,11 +14,21 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** 图片加载：内存 LruCache + 磁盘缓存 + 4 线程下载 */
 public class ImgLoader {
+
+    /** 图片尺寸回传（origW/origH=原始宽高，decW/decH=采样解码后宽高） */
+    public interface SizeCallback {
+        void onSize(int origW, int origH, int decW, int decH);
+    }
+
+    /** 缓存 key → {origW, origH, decW, decH}，命中内存缓存时也能回传尺寸 */
+    private static final ConcurrentHashMap<String, int[]> sizeCache =
+            new ConcurrentHashMap<String, int[]>();
 
     private static LruCache<String, Bitmap> mem;
     private static ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -55,12 +65,18 @@ public class ImgLoader {
         return android.content.res.Resources.getSystem().getDisplayMetrics().widthPixels;
     }
 
-    /** 按目标宽度做采样解码（避免加载原图造成卡顿/内存暴涨） */
+    /** 按目标宽度做采样解码（避免加载原图造成卡顿/内存暴涨）；out 顺带回传原始/解码尺寸 */
     private static Bitmap decodeSampled(String path, int reqWidth) {
+        return decodeSampled(path, reqWidth, null);
+    }
+
+    private static Bitmap decodeSampled(String path, int reqWidth, int[] out) {
         try {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeFile(path, o);
+            int origW = o.outWidth;
+            int origH = o.outHeight;
             int sample = 1;
             if (reqWidth > 0 && o.outWidth > reqWidth) {
                 while (o.outWidth / (sample * 2) >= reqWidth) sample *= 2;
@@ -68,14 +84,27 @@ public class ImgLoader {
             BitmapFactory.Options o2 = new BitmapFactory.Options();
             o2.inSampleSize = sample;
             o2.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
-            return BitmapFactory.decodeFile(path, o2);
+            Bitmap b = BitmapFactory.decodeFile(path, o2);
+            if (out != null && out.length >= 4) {
+                out[0] = origW;
+                out[1] = origH;
+                out[2] = b != null ? b.getWidth() : 0;
+                out[3] = b != null ? b.getHeight() : 0;
+            }
+            return b;
         } catch (Throwable t) {
             return null;
         }
     }
 
     public static void load(final String url, final ImageView iv) {
-        load(url, iv, 0);
+        load(url, iv, 0, null);
+    }
+
+    /** 指定采样宽度 + 尺寸回调的加载（供双页半宽采样、跨页判定、缩放基准使用） */
+    public static void load(final String url, final ImageView iv, final int reqWidth,
+                            final SizeCallback cb) {
+        load(url, iv, 0, reqWidth, cb);
     }
 
     /** 【v2.3】自动重试上限：弱网下最多再试 3 次（总计 4 次机会） */
@@ -86,16 +115,17 @@ public class ImgLoader {
      * 旧版失败时直接 return —— 页面永远黑屏，用户不知道发生了什么。
      * 新版：失败自动退避重试（1s/2s/4s），最终失败显示可识别的占位提示。
      */
-    private static void load(final String url, final ImageView iv, final int attempt) {
+    private static void load(final String url, final ImageView iv, final int attempt,
+                             final int reqOverride, final SizeCallback cb) {
         if (iv == null || url == null || url.isEmpty()) return;
-        int w = iv.getWidth();
+        int w = reqOverride > 0 ? reqOverride : iv.getWidth();
         if (w <= 0) w = screenWidth();
         final int req = w;
         final String ck = url + "@" + req;
         iv.setTag(url);
 
         // 【v2.3】首次尝试就放一个"加载中"占位，避免弱网时区域一片死黑什么都没
-        if (attempt == 0) {
+        if (attempt == 0 && cb == null) {
             UI.post(new Runnable() {
                 public void run() {
                     if (url.equals(iv.getTag()) && iv.getDrawable() == null) {
@@ -108,11 +138,17 @@ public class ImgLoader {
         // 本地图片（file:/path）
         if (url.startsWith("file:")) {
             Bitmap lb = mem.get(ck);
-            if (lb != null) { iv.setImageBitmap(lb); return; }
+            if (lb != null) {
+                iv.setImageBitmap(lb);
+                deliverSize(url, iv, ck, lb, cb);
+                return;
+            }
             pool.execute(new Runnable() {
                 public void run() {
-                    Bitmap b = decodeSampled(url.substring(5), req);
-                    deliverBitmap(url, iv, b, ck, attempt, true);
+                    int[] sz = new int[4];
+                    Bitmap b = decodeSampled(url.substring(5), req, sz);
+                    sizeCache.put(ck, sz);
+                    deliverBitmap(url, iv, b, ck, attempt, true, cb, sz);
                 }
             });
             return;
@@ -120,35 +156,56 @@ public class ImgLoader {
         Bitmap cached = mem.get(ck);
         if (cached != null) {
             iv.setImageBitmap(cached);
+            deliverSize(url, iv, ck, cached, cb);
             return;
         }
         final File f = new File(diskDir, key(url) + ".img");
         pool.execute(new Runnable() {
             public void run() {
                 Bitmap bmp = null;
+                int[] sz = new int[4];
                 try {
                     if (f.exists() && f.length() > 0) {
-                        bmp = decodeSampled(f.getAbsolutePath(), req);
+                        bmp = decodeSampled(f.getAbsolutePath(), req, sz);
                     }
                     if (bmp == null) {
-                        bmp = download(url, f, req);
+                        bmp = download(url, f, req, sz);
                     }
                 } catch (Exception ignored) {
                 }
-                deliverBitmap(url, iv, bmp, ck, attempt, false);
+                if (bmp != null) sizeCache.put(ck, sz);
+                deliverBitmap(url, iv, bmp, ck, attempt, false, cb, sz);
             }
         });
     }
 
+    /** 内存缓存命中时回传尺寸（优先用记录的原始尺寸，否则回退位图尺寸） */
+    private static void deliverSize(String url, ImageView iv, String ck, Bitmap bmp,
+                                    SizeCallback cb) {
+        if (cb == null || bmp == null) return;
+        int[] sz = sizeCache.get(ck);
+        int ow = sz != null && sz[0] > 0 ? sz[0] : bmp.getWidth();
+        int oh = sz != null && sz[1] > 0 ? sz[1] : bmp.getHeight();
+        cb.onSize(ow, oh, bmp.getWidth(), bmp.getHeight());
+    }
+
     /** 统一交付：成功设图 / 失败重试 / 最终失败显示占位 */
     private static void deliverBitmap(final String url, final ImageView iv, final Bitmap bmp,
-                                      final String ck, final int attempt, final boolean local) {
+                                      final String ck, final int attempt, final boolean local,
+                                      final SizeCallback cb, final int[] sz) {
         if (bmp != null) {
             mem.put(ck, bmp);
             UI.post(new Runnable() {
                 public void run() {
                     if (iv.getParent() == null) return;
-                    if (url.equals(iv.getTag())) iv.setImageBitmap(bmp);
+                    if (url.equals(iv.getTag())) {
+                        iv.setImageBitmap(bmp);
+                        if (cb != null) {
+                            int ow = sz != null && sz[0] > 0 ? sz[0] : bmp.getWidth();
+                            int oh = sz != null && sz[1] > 0 ? sz[1] : bmp.getHeight();
+                            cb.onSize(ow, oh, bmp.getWidth(), bmp.getHeight());
+                        }
+                    }
                 }
             });
             return;
@@ -160,7 +217,7 @@ public class ImgLoader {
                 public void run() {
                     if (!url.equals(iv.getTag())) return;   // 已被复用/切章
                     if (iv.getParent() == null) return;
-                    load(url, iv, attempt + 1);
+                    load(url, iv, attempt + 1, 0, cb);
                 }
             }, delay);
             return;
@@ -209,21 +266,21 @@ public class ImgLoader {
      * 旧实现内联的三套头与下载器不一致；venera-configs#232 证实拷贝 CDN
      * 禁用 Safari UA，统一后在线阅读与下载不会再出现"一个能看一个空白"。
      */
-    private static Bitmap download(String url, File cacheFile, int reqWidth) throws Exception {
+    private static Bitmap download(String url, File cacheFile, int reqWidth, int[] sz) throws Exception {
         // 【v2.9】先按请求的 URL（可能是高清变体 c1500x.webp）下载；
         //   失败再回退原始尺寸（c800x.jpg）——不同线路的 CDN 只提供部分尺寸，
         //   没有这一步就会出现"在线看整章空白"。
-        Bitmap b = downloadWithHeaders(url, cacheFile, reqWidth);
+        Bitmap b = downloadWithHeaders(url, cacheFile, reqWidth, sz);
         if (b != null) return b;
         String fb = Api.degradeImageUrl(url);
         if (fb != null) {
             android.util.Log.i("CopyManga", "img fallback → " + fb);
-            return downloadWithHeaders(fb, cacheFile, reqWidth);
+            return downloadWithHeaders(fb, cacheFile, reqWidth, sz);
         }
         return null;
     }
 
-    private static Bitmap downloadWithHeaders(String url, File cacheFile, int reqWidth) throws Exception {
+    private static Bitmap downloadWithHeaders(String url, File cacheFile, int reqWidth, int[] sz) throws Exception {
         String[][] headerSets = CopyApi.imageHeaderSets();
         for (String[] hs : headerSets) {
             HttpURLConnection c = null;
@@ -247,7 +304,7 @@ public class ImgLoader {
                 out.close();
                 in.close();
                 if (total <= 0) continue;      // 空响应 → 换下一套头
-                return decodeSampled(cacheFile.getAbsolutePath(), reqWidth);
+                return decodeSampled(cacheFile.getAbsolutePath(), reqWidth, sz);
             } catch (Exception e) {
                 // 换下一套头重试
             } finally {

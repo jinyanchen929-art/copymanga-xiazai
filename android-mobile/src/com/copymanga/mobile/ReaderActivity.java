@@ -1,9 +1,15 @@
 package com.copymanga.mobile;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -13,11 +19,14 @@ import android.view.ViewGroup;
 import android.widget.AbsListView;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.ProgressBar;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -42,8 +51,12 @@ public class ReaderActivity extends Activity {
     private static final int BG = 0xFF0D0D12;
     private static final int PANEL = 0xE61C1C26;
 
+    private static final int MODE_AUTO = Prefs.MODE_AUTO;
+    private static final int MODE_SINGLE = Prefs.MODE_SINGLE;
     private static final int MODE_PAGER = Prefs.MODE_PAGER;
     private static final int MODE_SCROLL = Prefs.MODE_SCROLL;
+    private static final int MODE_DOUBLE = Prefs.MODE_DOUBLE;
+    private static final int MODE_LONGSTRIP = Prefs.MODE_LONGSTRIP;
 
     private final ExecutorService net = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -63,7 +76,9 @@ public class ReaderActivity extends Activity {
     private final List<String> localChapters = new ArrayList<>(); // 本地章节（目录名）
     private int index = 0;
 
-    private int mode = MODE_PAGER;
+    /** 用户显式选择的模式（AUTO=-1 时按屏幕宽度解析，旋转不覆盖） */
+    private int prefMode = MODE_AUTO;
+    private int mode = MODE_SINGLE;
     private boolean rtl = true;
 
     private FrameLayout center;
@@ -71,13 +86,19 @@ public class ReaderActivity extends Activity {
     private ListView scrollList;
     /** 【v2.3】章节加载失败时的全屏提示 + 重试入口（弱网可见可操作） */
     private LinearLayout retryOverlay;
+    /** 亮度/护眼蒙版：仅加入 center，不覆盖 topBar/bottomBar */
+    private View brightnessMask, warmMask;
     private ScrollAdapter scrollAdapter;
     private List<String> currentUrls = new ArrayList<>();
 
     private LinearLayout topBar, bottomBar;
     private TextView titleView, pageView, subTitleView, modeBtn, autoBtn, posView, dirBtn;
     private TextView progressText;
-    private ProgressBar pageBar;
+    private SeekBar pageBar;
+    /** 拖动进度条期间暂停自动隐藏与图片跳转 */
+    private boolean seeking = false;
+    /** 放大态（PAN/PINCH）下暂停自动翻页 */
+    private boolean zoomed = false;
     private boolean barsVisible = true;
     private final Handler autoHide = new Handler(Looper.getMainLooper());
     private Runnable hideTask;
@@ -106,10 +127,12 @@ public class ReaderActivity extends Activity {
         if (n1 != null) names = n1;
         if (u1 != null) uuids = u1;
         // 阅读模式：intent 指定优先，否则用全局设置（设置页切换后对所有页面生效）
-        mode = i.hasExtra("mode") ? i.getIntExtra("mode", Prefs.MODE_PAGER)
+        prefMode = i.hasExtra("mode") ? i.getIntExtra("mode", Prefs.readerMode(this))
                 : Prefs.readerMode(this);
+        mode = resolveMode();
 
         buildUi();
+        applyOverlay();
         if (localDir != null) {
             scanLocalChapters();
             loadLocalChapter(index, true);
@@ -156,6 +179,11 @@ public class ReaderActivity extends Activity {
             public void onSwipePrevChapter() {
                 // 【v3.2】首页反向滑动 → 进入上一章
                 gotoChapter(index - 1);
+            }
+
+            public void onZoomStateChanged(boolean z) {
+                // 【R3/Q8】放大态暂停自动翻页，缩回 NORMAL 后恢复
+                zoomed = z;
             }
         });
         center.addView(pager, new FrameLayout.LayoutParams(
@@ -235,6 +263,18 @@ public class ReaderActivity extends Activity {
         center.addView(retryOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // ---------- 亮度 / 护眼蒙版（仅覆盖 center，setClickable(false) 触摸穿透） ----------
+        brightnessMask = new View(this);
+        brightnessMask.setClickable(false);
+        center.addView(brightnessMask, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        warmMask = new View(this);
+        warmMask.setClickable(false);
+        center.addView(warmMask, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // 蒙版加入后把失败层提到最前，保证弱网重试入口仍可见可点
+        retryOverlay.bringToFront();
+
         // ---------- 顶部悬浮栏 ----------
         topBar = Ui.horizontal(this);
         topBar.setBackground(panel(PANEL, 18));
@@ -263,14 +303,14 @@ public class ReaderActivity extends Activity {
         titles.addView(subTitleView);
         topBar.addView(titles);
 
-        modeBtn = Ui.text(this, "翻页", 11.5f, 0xFFD0D0DC, true);
+        modeBtn = Ui.text(this, "模式", 11.5f, 0xFFD0D0DC, true);
         modeBtn.setGravity(Gravity.CENTER);
         modeBtn.setPadding(Ui.dp(this, 9), Ui.dp(this, 5), Ui.dp(this, 9), Ui.dp(this, 5));
         modeBtn.setBackground(panel(0x33FFFFFF, 12));
         topBar.addView(modeBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         modeBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { cycleMode(); }
+            public void onClick(View v) { openModeMenu(); }
         });
 
         pageView = Ui.text(this, "", 11.5f, Color.WHITE, true);
@@ -297,11 +337,39 @@ public class ReaderActivity extends Activity {
         bottomBar.setBackground(panel(PANEL, 18));
         bottomBar.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10));
 
-        pageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pageBar.setMax(1000);
-        pageBar.setProgressDrawable(getResources().getDrawable(R.drawable.progress_bar));
+        // 【R1】可拖动 SeekBar：暗色轨道 #3A3A48 + 高亮 Ui.PRIMARY，代码构造不复用浅色 progress_bar
+        pageBar = new SeekBar(this);
+        pageBar.setMax(1);
+        pageBar.setProgressDrawable(buildSeekBarTrack());
+        pageBar.setThumb(buildSeekBarThumb());
+        pageBar.setThumbOffset(Ui.dp(this, 10));
+        pageBar.setSplitTrack(false);
+        pageBar.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
         bottomBar.addView(pageBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4)));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 28)));
+        pageBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (!fromUser || seeking) return;
+                int total = currentUrls.size();
+                if (total <= 0) return;
+                int p = Math.max(0, Math.min(progress, total - 1));
+                pageView.setText((p + 1) + "/" + total);
+                if (posView != null) posView.setText((p + 1) + " / " + total);
+                updateProgressText(p, total);
+            }
+
+            public void onStartTrackingTouch(SeekBar sb) {
+                seeking = true;
+                // 拖动期间暂停 4s 自动隐藏
+                if (hideTask != null) autoHide.removeCallbacks(hideTask);
+            }
+
+            public void onStopTrackingTouch(SeekBar sb) {
+                seeking = false;
+                jumpToPage(sb.getProgress());
+                scheduleAutoHide();
+            }
+        });
 
         LinearLayout nav = Ui.horizontal(this);
         nav.setGravity(Gravity.CENTER_VERTICAL);
@@ -374,6 +442,18 @@ public class ReaderActivity extends Activity {
             public void onClick(View v) { toggleRtl(); }
         });
 
+        TextView settingsBtn = Ui.text(this, "⚙ 显示/护眼", 11.5f, 0xFFD0D0DC, true);
+        settingsBtn.setGravity(Gravity.CENTER);
+        settingsBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 5), Ui.dp(this, 8), Ui.dp(this, 5));
+        settingsBtn.setBackground(panel(0x33FFFFFF, 12));
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.leftMargin = Ui.dp(this, 8);
+        tools.addView(settingsBtn, sLp);
+        settingsBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openSettingsDialog(); }
+        });
+
         bottomBar.addView(tools);
 
         FrameLayout.LayoutParams botLp = new FrameLayout.LayoutParams(
@@ -401,6 +481,47 @@ public class ReaderActivity extends Activity {
         return g;
     }
 
+    /** 代码构造暗色 SeekBar 轨道（#3A3A48）+ 高亮进度段（Ui.PRIMARY） */
+    private Drawable buildSeekBarTrack() {
+        GradientDrawable track = new GradientDrawable();
+        track.setShape(GradientDrawable.RECTANGLE);
+        track.setColor(0xFF3A3A48);
+        track.setCornerRadius(Ui.dp(this, 4));
+
+        GradientDrawable prog = new GradientDrawable();
+        prog.setShape(GradientDrawable.RECTANGLE);
+        prog.setColor(Ui.PRIMARY);
+        prog.setCornerRadius(Ui.dp(this, 4));
+
+        ClipDrawable clip = new ClipDrawable(prog, Gravity.LEFT, ClipDrawable.HORIZONTAL);
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{track, clip});
+        ld.setId(0, android.R.id.background);
+        ld.setId(1, android.R.id.progress);
+        return ld;
+    }
+
+    /** 代码构造 SeekBar 圆形拇指（直径 20dp） */
+    private Drawable buildSeekBarThumb() {
+        int d = Ui.dp(this, 20);
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(Color.WHITE);
+        g.setStroke(Ui.dp(this, 2), Ui.PRIMARY);
+        g.setSize(d, d);
+        return g;
+    }
+
+    /** 亮度/护眼蒙版即时应用（alpha 0~70% 黑蒙版 + 暖橙滤镜，不压暗工具栏） */
+    private void applyOverlay() {
+        if (brightnessMask == null || warmMask == null) return;
+        int pct = Prefs.readerBrightness(this);
+        int alpha = (int) ((100 - pct) / 100f * 0.70f * 255);
+        brightnessMask.setBackgroundColor((alpha << 24) | 0x000000);
+        int lv = Prefs.readerWarmOn(this) ? Prefs.readerWarmLevel(this) : 0;
+        int wa = (int) (lv / 100f * 0x55);
+        warmMask.setBackgroundColor((wa << 24) | 0x00FFB84D);
+    }
+
     // ================================================================ 模式
 
     /** 切章节后要从第 1 页重新开始 */
@@ -408,22 +529,51 @@ public class ReaderActivity extends Activity {
     /** 【v2.3】applyMode 内部会触发 onPageChanged，需屏蔽以免恢复前把真实页码覆盖为 0 */
     private boolean applyingMode = false;
 
+    private boolean isPagerMode() {
+        return mode == MODE_SINGLE || mode == MODE_DOUBLE;
+    }
+
+    /** AUTO 按屏幕宽窄解析为单页/双页；DOUBLE 窄屏回落单页；不覆盖 prefMode */
+    private int resolveMode() {
+        boolean wide = Ui.useWideLayout(this);
+        if (prefMode == MODE_AUTO) return wide ? MODE_DOUBLE : MODE_SINGLE;
+        if (prefMode == MODE_DOUBLE && !wide) return MODE_SINGLE;
+        return prefMode;
+    }
+
+    private String modeName(int m) {
+        switch (m) {
+            case MODE_DOUBLE: return "双页";
+            case MODE_LONGSTRIP: return "长条";
+            case MODE_SCROLL: return "条漫";
+            default: return "单页";
+        }
+    }
+
     private void applyMode() {
         if (pager == null || modeBtn == null) return;
         applyingMode = true;
         try {
-            boolean pagerMode = (mode == MODE_PAGER);
-            // 切模式时保留当前页；切章节时回到第 1 页
+            // 切模式时保留当前页（按旧 mode 取图索引）；切章节时回到第 1 页
             int keep = (resetPage || currentUrls.isEmpty()) ? 0 : currentPage();
             resetPage = false;
+            mode = resolveMode();
+            boolean pagerMode = isPagerMode();
+            boolean wide = Ui.useWideLayout(this);
+            boolean doubleOn = (mode == MODE_DOUBLE) && wide;
+            int fit = Prefs.readerFitMode(this);
             pager.setVisibility(pagerMode ? View.VISIBLE : View.GONE);
             scrollList.setVisibility(pagerMode ? View.GONE : View.VISIBLE);
             pager.setRtl(rtl);
-            modeBtn.setText(pagerMode ? "翻页" : "滚动");
+            pager.setDoublePage(doubleOn);
+            pager.setFitMode(fit);
+            pager.setSpreadThreshold(Prefs.readerSpreadT100(this) / 100f);
+            modeBtn.setText(modeName(mode));
             if (pagerMode) {
                 pager.setPages(currentUrls);
                 if (keep > 0) pager.setCurrent(keep, false);
             } else {
+                scrollAdapter.setFitMode(fit);
                 scrollAdapter.setUrls(currentUrls);
                 if (keep > 0) scrollList.setSelection(keep);
             }
@@ -432,16 +582,182 @@ public class ReaderActivity extends Activity {
         } finally {
             applyingMode = false;
         }
+        restartAuto();
     }
 
-    private void cycleMode() {
-        mode = (mode == MODE_PAGER) ? MODE_SCROLL : MODE_PAGER;
-        // 写入全局设置 → 对所有页面生效（下次打开阅读器直接用该模式）
-        Prefs.setReaderMode(this, mode);
-        applyMode();
-        Toast.makeText(this, mode == MODE_PAGER ? "左右翻页模式" : "上下滚动模式",
-                Toast.LENGTH_SHORT).show();
-        restartAuto();
+    /** 顶部 modeBtn：弹出模式菜单，选中写 Prefs 并 applyMode() */
+    private void openModeMenu() {
+        final int[] vals = {MODE_AUTO, MODE_SINGLE, MODE_DOUBLE, MODE_LONGSTRIP, MODE_SCROLL};
+        final String[] names = {"自动（按屏幕）", "单页", "双页跨页", "长条滚动", "条漫 Webtoon"};
+        int checked = 0;
+        for (int i = 0; i < vals.length; i++) if (vals[i] == prefMode) checked = i;
+        if (hideTask != null) autoHide.removeCallbacks(hideTask);
+        new AlertDialog.Builder(this)
+                .setTitle("阅读模式")
+                .setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        prefMode = vals[which];
+                        Prefs.setReaderMode(ReaderActivity.this, prefMode);
+                        applyMode();
+                        d.dismiss();
+                        Toast.makeText(ReaderActivity.this, "已切换为「" + names[which] + "」",
+                                Toast.LENGTH_SHORT).show();
+                        scheduleAutoHide();
+                    }
+                })
+                .setNegativeButton("取消", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { scheduleAutoHide(); }
+                })
+                .show();
+    }
+
+    /** ⚙ 显示/护眼弹窗：亮度、护眼开关/强度、图片缩放、阅读模式，即时预览+写 Prefs */
+    private void openSettingsDialog() {
+        if (hideTask != null) autoHide.removeCallbacks(hideTask);
+        LinearLayout box = Ui.vertical(this);
+        box.setPadding(Ui.dp(this, 18), Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 8));
+
+        // 亮度 0~100
+        TextView lb = Ui.text(this, "亮度：" + Prefs.readerBrightness(this) + "%",
+                14f, 0xFFE0E0EC, true);
+        box.addView(lb);
+        final SeekBar brBar = new SeekBar(this);
+        brBar.setMax(100);
+        brBar.setProgress(Prefs.readerBrightness(this));
+        brBar.setProgressDrawable(buildSeekBarTrack());
+        brBar.setThumb(buildSeekBarThumb());
+        brBar.setThumbOffset(Ui.dp(this, 10));
+        brBar.setSplitTrack(false);
+        box.addView(brBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 36)));
+        brBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (!fromUser) return;
+                lb.setText("亮度：" + p + "%");
+                Prefs.setReaderBrightness(ReaderActivity.this, p);
+                applyOverlay();
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+
+        // 护眼开关 + 强度
+        final CheckBox warmOn = new CheckBox(this);
+        warmOn.setText("护眼滤镜（暖色降蓝光）");
+        warmOn.setTextColor(0xFFE0E0EC);
+        warmOn.setChecked(Prefs.readerWarmOn(this));
+        box.addView(warmOn);
+        final TextView wlLabel = Ui.text(this, "护眼强度：" + Prefs.readerWarmLevel(this) + "%",
+                13f, 0xFFB8B8C8, false);
+        box.addView(wlLabel);
+        final SeekBar wlBar = new SeekBar(this);
+        wlBar.setMax(100);
+        wlBar.setProgress(Prefs.readerWarmLevel(this));
+        wlBar.setProgressDrawable(buildSeekBarTrack());
+        wlBar.setThumb(buildSeekBarThumb());
+        wlBar.setThumbOffset(Ui.dp(this, 10));
+        wlBar.setSplitTrack(false);
+        box.addView(wlBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 36)));
+        wlBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (!fromUser) return;
+                wlLabel.setText("护眼强度：" + p + "%");
+                Prefs.setReaderWarmLevel(ReaderActivity.this, p);
+                applyOverlay();
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        warmOn.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(CompoundButton b, boolean on) {
+                Prefs.setReaderWarmOn(ReaderActivity.this, on);
+                applyOverlay();
+            }
+        });
+
+        // 图片缩放：整宽 / 整页 / 原始尺寸
+        box.addView(Ui.text(this, "图片缩放", 14f, 0xFFE0E0EC, true));
+        final int[] fitVals = {Prefs.FIT_WIDTH, Prefs.FIT_PAGE, Prefs.FIT_ORIGINAL};
+        final String[] fitNames = {"整宽", "整页", "原始尺寸"};
+        LinearLayout fitRow = Ui.horizontal(this);
+        final TextView[] fitViews = new TextView[3];
+        for (int i = 0; i < 3; i++) {
+            final int f = fitVals[i];
+            TextView t = Ui.text(this, fitNames[i], 12.5f, 0xFFD0D0DC, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(this, 10), Ui.dp(this, 7), Ui.dp(this, 10), Ui.dp(this, 7));
+            t.setBackground(panel(0x33FFFFFF, 12));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = Ui.dp(this, 6);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    Prefs.setReaderFitMode(ReaderActivity.this, f);
+                    pager.setFitMode(f);
+                    scrollAdapter.setFitMode(f);
+                    for (int k = 0; k < fitViews.length; k++) {
+                        fitViews[k].setTextColor(fitVals[k] == f ? Ui.PRIMARY : 0xFFD0D0DC);
+                    }
+                }
+            });
+            fitRow.addView(t);
+            fitViews[i] = t;
+        }
+        int curFit = Prefs.readerFitMode(this);
+        for (int k = 0; k < fitViews.length; k++) {
+            fitViews[k].setTextColor(fitVals[k] == curFit ? Ui.PRIMARY : 0xFFD0D0DC);
+        }
+        box.addView(fitRow);
+
+        // 阅读模式（与顶部菜单同源）
+        box.addView(Ui.text(this, "阅读模式", 14f, 0xFFE0E0EC, true));
+        final int[] modeVals = {MODE_AUTO, MODE_SINGLE, MODE_DOUBLE, MODE_LONGSTRIP, MODE_SCROLL};
+        final String[] modeNames = {"自动", "单页", "双页", "长条", "条漫"};
+        LinearLayout modeRow = Ui.horizontal(this);
+        final TextView[] modeViews = new TextView[5];
+        for (int i = 0; i < 5; i++) {
+            final int m = modeVals[i];
+            TextView t = Ui.text(this, modeNames[i], 11.5f, 0xFFD0D0DC, false);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(Ui.dp(this, 4), Ui.dp(this, 7), Ui.dp(this, 4), Ui.dp(this, 7));
+            t.setBackground(panel(0x33FFFFFF, 12));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.leftMargin = Ui.dp(this, 4);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    prefMode = m;
+                    Prefs.setReaderMode(ReaderActivity.this, m);
+                    applyMode();
+                    for (int k = 0; k < modeViews.length; k++) {
+                        modeViews[k].setTextColor(modeVals[k] == m ? Ui.PRIMARY : 0xFFD0D0DC);
+                    }
+                }
+            });
+            modeRow.addView(t);
+            modeViews[i] = t;
+        }
+        int curM = prefMode;
+        for (int k = 0; k < modeViews.length; k++) {
+            modeViews[k].setTextColor(modeVals[k] == curM ? Ui.PRIMARY : 0xFFD0D0DC);
+        }
+        box.addView(modeRow);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("⚙ 显示 / 护眼")
+                .setView(scroll)
+                .setPositiveButton("完成", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { scheduleAutoHide(); }
+                })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    public void onCancel(DialogInterface d) { scheduleAutoHide(); }
+                })
+                .show();
     }
 
     private void toggleRtl() {
@@ -473,7 +789,12 @@ public class ReaderActivity extends Activity {
         autoTask = new Runnable() {
             @Override
             public void run() {
-                if (mode == MODE_PAGER) {
+                // 【Q8】放大态（PAN/PINCH）跳过翻页，仅延时重检；缩回 NORMAL 自动恢复
+                if (zoomed) {
+                    autoHandler.postDelayed(this, 1000);
+                    return;
+                }
+                if (isPagerMode()) {
                     if (pager.getCurrent() >= pager.getCount() - 1) {
                         // 末页 → 下一章
                         if (!gotoChapter(index + 1)) autoHandler.postDelayed(this, 1000);
@@ -731,7 +1052,7 @@ public class ReaderActivity extends Activity {
     }
 
     private void turnPage(int dir) {
-        if (mode == MODE_PAGER) {
+        if (isPagerMode()) {
             pager.turn(dir);
         } else {
             int first = scrollList.getFirstVisiblePosition();
@@ -748,13 +1069,19 @@ public class ReaderActivity extends Activity {
         if (pageView == null || pageBar == null) return;
         if (total <= 0) {
             pageView.setText("0 / 0");
+            pageBar.setMax(0);
             pageBar.setProgress(0);
+            if (posView != null) posView.setText("0 / 0");
             if (progressText != null) progressText.setText("");
             return;
         }
         int p = Math.max(0, Math.min(first, total - 1));
         pageView.setText((p + 1) + "/" + total);
-        pageBar.setProgress((int) ((p + 1) * 1000L / total));
+        // SeekBar 绑定图索引，max=total-1；拖动期间不覆盖用户正在拖的位置
+        if (!seeking) {
+            pageBar.setMax(total - 1);
+            pageBar.setProgress(p);
+        }
         if (posView != null) posView.setText((p + 1) + " / " + total);
         updateProgressText(p, total);
     }
@@ -810,19 +1137,22 @@ public class ReaderActivity extends Activity {
                 .show();
     }
 
-    /** 跳到指定页（0 基） */
+    /** 跳到指定页（0 基图索引） */
     private void jumpToPage(int page) {
-        if (mode == MODE_PAGER) {
-            pager.setCurrent(page, false);
+        int total = currentUrls.size();
+        if (total <= 0) return;
+        int p = Math.max(0, Math.min(page, total - 1));
+        if (isPagerMode()) {
+            pager.setCurrent(p, false);
         } else {
-            scrollList.setSelection(page);
+            scrollList.setSelection(p);
         }
-        updateIndicator(page, currentUrls.size());
+        updateIndicator(p, total);
         saveProgressNow();
     }
 
     private int currentPage() {
-        if (mode == MODE_PAGER) return pager.getCurrent();
+        if (isPagerMode()) return pager.getCurrent();
         return scrollList.getFirstVisiblePosition();
     }
 
@@ -865,7 +1195,7 @@ public class ReaderActivity extends Activity {
             ui.post(new Runnable() {
                 public void run() {
                     if (destroyed) return;
-                    if (mode == MODE_PAGER) pager.setCurrent(page, false);
+                    if (isPagerMode()) pager.setCurrent(page, false);
                     else scrollList.setSelection(page);
                     updateIndicator(page, currentUrls.size());
                 }
@@ -926,6 +1256,22 @@ public class ReaderActivity extends Activity {
         super.onDestroy();
     }
 
+    /** 【R6】横竖屏免重建：先落盘图索引，保 prefMode，复位缩放，按图索引恢复并重排双页 */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (destroyed || pager == null) return;
+        saveProgressNow();
+        int keep = currentPage();
+        pager.resetZoom();
+        applyMode();
+        pager.setCurrent(keep, false);
+        if (!isPagerMode()) scrollList.setSelection(keep);
+        applyOverlay();
+        updateIndicator(keep, currentUrls.size());
+        restartAuto();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -943,10 +1289,16 @@ public class ReaderActivity extends Activity {
     /** 连续滚动适配器（修复：不再用 findViewWithTag，避免 tag 被 URL 覆盖后取不到控件） */
     class ScrollAdapter extends BaseAdapter {
         private final List<String> urls = new ArrayList<>();
+        private int fitMode = Prefs.FIT_PAGE;
 
         void setUrls(List<String> u) {
             urls.clear();
             if (u != null) urls.addAll(u);
+            notifyDataSetChanged();
+        }
+
+        void setFitMode(int fit) {
+            fitMode = fit;
             notifyDataSetChanged();
         }
 
@@ -961,12 +1313,10 @@ public class ReaderActivity extends Activity {
                 wrap = new FrameLayout(ReaderActivity.this);
                 wrap.setLayoutParams(new AbsListView.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                wrap.setPadding(0, 0, 0, Ui.dp(ReaderActivity.this, 4));
                 wrap.setBackgroundColor(BG);
 
                 ImageView iv = new ImageView(ReaderActivity.this);
                 iv.setAdjustViewBounds(true);
-                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 iv.setBackgroundColor(BG);
                 wrap.addView(iv, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -982,6 +1332,11 @@ public class ReaderActivity extends Activity {
                     return getView(pos, null, parent);
                 }
             }
+            // 条漫 / 长条连续滚动：图间 0dp 无分页黑边；其余保留小间隔
+            boolean seamless = (mode == MODE_SCROLL || mode == MODE_LONGSTRIP);
+            wrap.setPadding(0, 0, 0, seamless ? 0 : Ui.dp(ReaderActivity.this, 4));
+            h.iv.setScaleType((mode == MODE_LONGSTRIP && fitMode == Prefs.FIT_WIDTH)
+                    ? ImageView.ScaleType.FIT_XY : ImageView.ScaleType.FIT_CENTER);
             if (pos < urls.size()) {
                 String url = urls.get(pos);
                 h.iv.setTag(url);

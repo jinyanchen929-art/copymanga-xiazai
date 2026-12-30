@@ -368,17 +368,82 @@ public class Prefs {
     public static final String DOWNLOAD_QUEUE_KEY = "dl_queue";
 
     // ---------- 阅读模式（全局配置，两端通用） ----------
-    /** 阅读模式：0=左右翻页  1=上下滚动 */
-    public static final int MODE_PAGER = 0;
+    /** 阅读模式：-1=自动(按屏幕) 0=单页/左右翻页 1=上下滚动(条漫) 2=双页 3=长条滚动 */
+    public static final int MODE_AUTO = -1;
+    public static final int MODE_SINGLE = 0;
+    public static final int MODE_PAGER = 0;      // 兼容旧常量（= MODE_SINGLE）
     public static final int MODE_SCROLL = 1;
+    public static final int MODE_DOUBLE = 2;
+    public static final int MODE_LONGSTRIP = 3;
 
-    /** 全局阅读模式（设置页可切换，对所有页面生效） */
+    /** 图片适配基准：0=整页 1=整宽 2=原始尺寸 */
+    public static final int FIT_PAGE = 0;
+    public static final int FIT_WIDTH = 1;
+    public static final int FIT_ORIGINAL = 2;
+
+    // 阅读器设置项 key（整数型，统一走 rawInt/putRawInt）
+    public static final String KEY_BRIGHTNESS = "rd_brightness";
+    public static final String KEY_WARM_ON = "rd_warm_on";
+    public static final String KEY_WARM_LEVEL = "rd_warm_level";
+    public static final String KEY_FIT_MODE = "rd_fit_mode";
+    public static final String KEY_SPREAD_T = "rd_spread_t100";
+
+    /** 全局阅读模式（设置页可切换，对所有页面生效；老用户旧值 0/1 无缝兼容） */
     public static int readerMode(Context c) {
-        return sp(c).getInt("reader_mode", MODE_PAGER);
+        return sp(c).getInt("reader_mode", MODE_AUTO);
     }
 
     public static void setReaderMode(Context c, int mode) {
-        sp(c).edit().putInt("reader_mode", mode == MODE_SCROLL ? MODE_SCROLL : MODE_PAGER).apply();
+        int m = Math.max(MODE_AUTO, Math.min(MODE_LONGSTRIP, mode));
+        sp(c).edit().putInt("reader_mode", m).apply();
+    }
+
+    // ---------- 阅读器显示/护眼/缩放设置（基于 rawInt/putRawInt） ----------
+    /** 亮度百分比 0~100，默认 100（无蒙版） */
+    public static int readerBrightness(Context c) {
+        return Math.max(0, Math.min(100, rawInt(c, KEY_BRIGHTNESS, 100)));
+    }
+
+    public static void setReaderBrightness(Context c, int pct) {
+        putRawInt(c, KEY_BRIGHTNESS, Math.max(0, Math.min(100, pct)));
+    }
+
+    /** 护眼滤镜开关（0/1，默认关） */
+    public static boolean readerWarmOn(Context c) {
+        return rawInt(c, KEY_WARM_ON, 0) != 0;
+    }
+
+    public static void setReaderWarmOn(Context c, boolean on) {
+        putRawInt(c, KEY_WARM_ON, on ? 1 : 0);
+    }
+
+    /** 护眼暖色强度百分比 0~100，默认 50 */
+    public static int readerWarmLevel(Context c) {
+        return Math.max(0, Math.min(100, rawInt(c, KEY_WARM_LEVEL, 50)));
+    }
+
+    public static void setReaderWarmLevel(Context c, int pct) {
+        putRawInt(c, KEY_WARM_LEVEL, Math.max(0, Math.min(100, pct)));
+    }
+
+    /** 图片适配基准 FIT_PAGE/FIT_WIDTH/FIT_ORIGINAL，默认 FIT_PAGE */
+    public static int readerFitMode(Context c) {
+        int v = rawInt(c, KEY_FIT_MODE, FIT_PAGE);
+        return (v >= FIT_PAGE && v <= FIT_ORIGINAL) ? v : FIT_PAGE;
+    }
+
+    public static void setReaderFitMode(Context c, int fit) {
+        if (fit < FIT_PAGE || fit > FIT_ORIGINAL) fit = FIT_PAGE;
+        putRawInt(c, KEY_FIT_MODE, fit);
+    }
+
+    /** 跨页大图宽高比阈值 ×100（默认 175 = 1.75，范围 160~200） */
+    public static int readerSpreadT100(Context c) {
+        return Math.max(160, Math.min(200, rawInt(c, KEY_SPREAD_T, 175)));
+    }
+
+    public static void setReaderSpreadT100(Context c, int t100) {
+        putRawInt(c, KEY_SPREAD_T, Math.max(160, Math.min(200, t100)));
     }
 
     // ---------- 下载并发数 ----------
