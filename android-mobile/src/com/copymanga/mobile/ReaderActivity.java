@@ -90,6 +90,8 @@ public class ReaderActivity extends Activity {
     private View brightnessMask, warmMask;
     private ScrollAdapter scrollAdapter;
     private List<String> currentUrls = new ArrayList<>();
+    /** 【v3.7 BugFix】当前章节图片列表已加载完成且非空；加载中/空列表禁止滑动跨章 */
+    private boolean chapterReady = false;
 
     private LinearLayout topBar, bottomBar;
     private TextView titleView, pageView, subTitleView, modeBtn, autoBtn, posView, dirBtn, swBtn;
@@ -173,12 +175,14 @@ public class ReaderActivity extends Activity {
 
             public void onSwipeNextChapter() {
                 // 末页继续滑动 → 直接进入下一章（受全局开关控制）
+                if (!chapterReady) return;
                 if (!Prefs.swipeNextChapter(ReaderActivity.this)) return;
                 gotoChapter(index + 1);
             }
 
             public void onSwipePrevChapter() {
                 // 【v3.2】首页反向滑动 → 进入上一章（受全局开关控制）
+                if (!chapterReady) return;
                 if (!Prefs.swipeNextChapter(ReaderActivity.this)) return;
                 gotoChapter(index - 1);
             }
@@ -238,10 +242,12 @@ public class ReaderActivity extends Activity {
                             if (dt < 600 && Math.abs(dy) > thr
                                     && Math.abs(dy) > Math.abs(e.getX() - downX)) {
                                 int cnt = scrollAdapter.getCount();
-                                if (dy < 0 && scrollList.getLastVisiblePosition() >= cnt - 1) {
-                                    if (Prefs.swipeNextChapter(ReaderActivity.this)) gotoChapter(index + 1);
-                                } else if (dy > 0 && scrollList.getFirstVisiblePosition() == 0) {
-                                    if (Prefs.swipeNextChapter(ReaderActivity.this)) gotoChapter(index - 1);
+                                if (chapterReady && cnt > 0) {
+                                    if (dy < 0 && scrollList.getLastVisiblePosition() >= cnt - 1) {
+                                        if (Prefs.swipeNextChapter(ReaderActivity.this)) gotoChapter(index + 1);
+                                    } else if (dy > 0 && scrollList.getFirstVisiblePosition() == 0) {
+                                        if (Prefs.swipeNextChapter(ReaderActivity.this)) gotoChapter(index - 1);
+                                    }
                                 }
                             }
                         }
@@ -884,6 +890,7 @@ public class ReaderActivity extends Activity {
         if (titleView != null) titleView.setText(comicName.isEmpty() ? chName : comicName);
         if (subTitleView != null) subTitleView.setText(chName + " · 加载中…");
         currentUrls = new ArrayList<String>();
+        chapterReady = false;
         applyMode();
         net.execute(new Runnable() {
             public void run() {
@@ -899,6 +906,7 @@ public class ReaderActivity extends Activity {
                             resetPage = true;   // 新章节从第 1 页开始
                             currentUrls = urls;
                             applyMode();
+                            chapterReady = !urls.isEmpty();
                             if (subTitleView != null) subTitleView.setText(chName + " · " + urls.size() + " 页");
                             // 【v2.3】R6/R7：用真实恢复页码落盘，禁止写死 0 覆盖翻页后的进度
                             int page = restore ? restoreProgress(chName, urls.size())
@@ -936,6 +944,7 @@ public class ReaderActivity extends Activity {
         if (titleView != null) titleView.setText(comicName.isEmpty() ? chName : comicName);
         if (subTitleView != null) subTitleView.setText(chName + " · 加载中…");
         currentUrls = new ArrayList<String>();
+        chapterReady = false;
         applyMode();
         final File dir = new File(new File(Downloader.rootDir(this),
                 Downloader.safe(comicName)), Downloader.safe(chName));
@@ -964,6 +973,7 @@ public class ReaderActivity extends Activity {
                             resetPage = true;
                             currentUrls = urls;
                             applyMode();
+                            chapterReady = !urls.isEmpty();
                             if (subTitleView != null) subTitleView.setText(chName + " · " + urls.size() + " 页");
                             if (urls.isEmpty() && !destroyed) {
                                 Toast.makeText(ReaderActivity.this, "本地没有图片", Toast.LENGTH_SHORT).show();

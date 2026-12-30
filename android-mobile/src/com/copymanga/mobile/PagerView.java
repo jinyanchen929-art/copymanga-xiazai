@@ -772,15 +772,17 @@ public class PagerView extends ViewGroup {
         if (effective < -threshold) target = curSlot + 1;
         else if (effective > threshold) target = curSlot - 1;
         final int t = target;
-        if (target >= slots.size() && Math.abs(effective) > threshold) {
-            // 末页继续滑 → 进入下一章
+        if (target >= slots.size() && !slots.isEmpty()
+                && curSlot >= slots.size() - 1 && Math.abs(effective) > threshold) {
+            // 末页继续滑 → 进入下一章（必须停在最后一槽，空列表/中间槽不跨章）
             gestureState = FLING;
             animateOffset(0);
             if (listener != null) listener.onSwipeNextChapter();
             return;
         }
-        if (target < 0 && Math.abs(effective) > threshold) {
-            // 【v3.2】首页反向滑 → 进入上一章
+        if (target < 0 && !slots.isEmpty()
+                && curSlot <= 0 && Math.abs(effective) > threshold) {
+            // 【v3.2】首页反向滑 → 进入上一章（必须停在第一槽，空列表/中间槽不跨章）
             gestureState = FLING;
             animateOffset(0);
             if (listener != null) listener.onSwipePrevChapter();
